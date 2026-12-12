@@ -1842,6 +1842,109 @@ def _tick_at(component, when):
         run_async(component.control_tick(when))
 
 
+def test_explicit_control_diagnostics_for_plan_and_switches():
+    """Explain silent plan and control gates without writing to the charger or repeating each tick."""
+    charger = _charger(release_state="default", pilot_status="C", charging=True)
+    component = _control_component({1: PLAN_OUTSIDE}, [charger], hypervolt_car_index=1)
+    assert _logged(component, "control diagnostic [assignment] explicit car 1")
+    assert _logged(_control_component({}), "control diagnostic [assignment] positional mapping")
+    component.base.args["octopus_intelligent_slot"] = ["binary_sensor.edf_vw_dispatch"]
+    now = CONTROL_NOW + datetime.timedelta(minutes=5)
+    _tick_at(component, CONTROL_NOW)
+    component.base.plan_last_updated = CONTROL_NOW
+    component.base.plan_valid = True
+    _tick_at(component, now)
+    assert _requests(component) == []
+    waiting = "control diagnostic [plan] waiting for valid post-binding plan"
+    assert _logged(component, waiting)
+    assert _logged(component, "plan_last_updated=" + CONTROL_NOW.isoformat())
+    before = len(component.log_messages)
+    _tick_at(component, now)
+    assert len(component.log_messages) == before
+
+    _publish_fresh_hypervolt_plan(component)
+    component.base.prediction_started = True
+    _tick_at(component, now)
+    assert _logged(component, "prediction_in_progress=True")
+    component.base.prediction_started = False
+    component.base.args["set_read_only"] = True
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [plan] read-only")
+    component.base.args["set_read_only"] = False
+    component.charger_control_enabled = False
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [plan] The Hypervolt control switch")
+    assert _requests(component) == []
+    component.charger_control_enabled = True
+    _tick_at(component, now)
+    assert _logged(component, "active_window=False")
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+
+
+def test_explicit_control_diagnostics_for_stop_outcome():
+    """Distinguish a quiet socket, a reported pause and a successful stop of the same charger."""
+    charger = _charger(release_state="default", pilot_status="C", charging=True, last_message=time.time() - STALE_SECONDS - 1)
+    store = _Storage()
+    component = _control_component({1: PLAN_OUTSIDE}, [charger], storage=store, hypervolt_car_index=1)
+    now = CONTROL_NOW + datetime.timedelta(minutes=5)
+    _tick_at(component, CONTROL_NOW)
+    _publish_fresh_hypervolt_plan(component)
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [telemetry] stale charger telemetry")
+    charger.last_message = time.time()
+    charger.release_state = "released"
+    _tick_at(component, now)
+    assert _logged(component, "release_state=released charging=True")
+    assert _logged(component, "control diagnostic [stop] already reported paused")
+    assert _requests(component) == []
+    assert not component.released_by_predbat
+
+    charger.release_state = "default"
+    with patch.object(store, "save", new_callable=AsyncMock, return_value=False):
+        _tick_at(component, now)
+    assert _logged(component, "control diagnostic [stop] deferred before vendor request")
+    assert _logged(component, "storage_saved=False")
+    assert _requests(component) == []
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [command] vendor acknowledged action=stop source=Predbat plan")
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+
+
+def test_explicit_control_diagnostics_distinguish_external_resume():
+    """A manual pause lifted outside Predbat can progress through waiting to charging with no Predbat start."""
+    charger = _charger(release_state="released", pilot_status="B", charging=False)
+    component = _control_component({1: PLAN_INSIDE}, [charger], hypervolt_car_index=1)
+    now = CONTROL_NOW + datetime.timedelta(minutes=5)
+    _tick_at(component, CONTROL_NOW)
+    _publish_fresh_hypervolt_plan(component)
+    _tick_at(component, now)
+    assert _requests(component) == []
+
+    apply_snapshot(charger, {"release_state": "default"})
+    run_async(component.publish_data())
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [session] observed charger state car=1 status=connected pilot=B release_state=default charging=False")
+    apply_session(charger, {"charging": True, "ev_power": 7070})
+    run_async(component.publish_data())
+    assert _logged(component, "control diagnostic [session] observed charger state car=1 status=charging pilot=B release_state=default charging=True")
+    assert not _logged(component, "control diagnostic [command]")
+    assert _requests(component) == []
+
+    run_async(component.switch_event_handler(SWITCH, "turn_on"))
+    assert _logged(component, "control diagnostic [command] vendor acknowledged action=allow charging source=manual Predbat switch")
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": False})]
+
+    owned = _charger(release_state="released", pilot_status="B", charging=False)
+    store = _Storage()
+    store.data[(HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)] = {"released": [V3_ID], "held_cars": {V3_ID: 1}}
+    component = _control_component({1: PLAN_INSIDE}, [owned], storage=store, hypervolt_car_index=1)
+    _tick_at(component, CONTROL_NOW)
+    _publish_fresh_hypervolt_plan(component)
+    _tick_at(component, now)
+    assert _logged(component, "control diagnostic [command] vendor acknowledged action=allow charging source=Predbat plan")
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": False})]
+
+
 def _set_supplier_dispatch(component, car, start, end, *, active=True):
     """Publish a charger-led supplier dispatch on one car through the HA fixture."""
     sensor = "binary_sensor.supplier_charger_dispatch"
@@ -3316,6 +3419,9 @@ def test_hypervolt(my_predbat=None):
     test_automatic_config_api_2_info()
     test_explicit_car_wiring_and_control()
     test_explicit_car_rejects_unsafe_assignments()
+    test_explicit_control_diagnostics_for_plan_and_switches()
+    test_explicit_control_diagnostics_for_stop_outcome()
+    test_explicit_control_diagnostics_distinguish_external_resume()
     test_explicit_car_cancellation_and_reassignment()
     test_explicit_car_late_dispatch_conflict()
     test_explicit_supplier_hand_back_waits_for_dispatch()

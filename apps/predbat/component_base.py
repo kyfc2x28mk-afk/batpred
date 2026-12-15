@@ -165,6 +165,7 @@ class ComponentBase(ABC):
     # AttributeError escaping run() is exactly the degradation an observer is forbidden to cause.
     component_name = None
     _discovery_report = None
+    run_interval = 60
 
     def __init__(self, base, **kwargs):
         """
@@ -617,8 +618,8 @@ class ComponentBase(ABC):
         - Run the main processing loop until api_stop is True
         - Clean up resources before exiting
 
-        After startup the loop runs every 60 seconds counted from process start, which is cheap
-        and spreads components across the minute, but drifts later by each run()'s own duration.
+        After startup the loop runs every run_interval seconds (60 by default) counted from process
+        start. This spreads components across the minute, but drifts later by each run()'s duration.
         A component whose registry entry sets "align_minute" instead runs ALIGN_MINUTE_OFFSET_SECONDS
         past every wall-clock minute boundary, skipping any boundary a slow run() overran, and its
         run() is passed seconds in whole-minute steps so interval checks inside it keep their period.
@@ -649,8 +650,7 @@ class ComponentBase(ABC):
                         elapsed_minutes = max(1, int(round((time.monotonic() - last_run_monotonic) / 60.0)))
                         run_seconds = last_run_seconds + 60 * elapsed_minutes
                 else:
-                    # After startup, run every 60 seconds
-                    if seconds % 60 == 0:
+                    if seconds % self.run_interval == 0:
                         should_run = True
 
                 if should_run:

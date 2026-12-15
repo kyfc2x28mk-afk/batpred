@@ -1698,6 +1698,365 @@ def _publish_fresh_hypervolt_plan(component):
     component.base.plan_last_updated = CONTROL_NOW + datetime.timedelta(minutes=5)
 
 
+def _scheduled_hypervolt(charger=None, storage=None):
+    """Build a stopped component that must discover its charger and bind Car 1 on startup."""
+    component = _make_component([charger or _charger(release_state="default", pilot_status="C", charging=True)], hypervolt_control=True, hypervolt_car_index=1)
+    component.local_tz = component.base.local_tz = CONTROL_TZ
+    if storage is not None:
+        component.base.components = _Components(storage)
+    component.base.args["octopus_intelligent_slot"] = ["binary_sensor.edf_vw_dispatch"]
+    component.base.set_state_wrapper("binary_sensor.edf_vw_dispatch", "on", {"is_charger": False})
+    component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "on", {"planned": PLAN_INSIDE})
+    return component
+
+
+def _run_hypervolt_schedule(component, until, on_advance=None):
+    """Run the real scheduler on a virtual clock, exposing when each sleep ends."""
+    elapsed = 0
+    start = CONTROL_NOW + datetime.timedelta(minutes=4, seconds=40)
+
+    async def advance(seconds):
+        """Advance time through a scheduler sleep or the final shutdown wait."""
+        nonlocal elapsed
+        elapsed += seconds
+        if on_advance is not None:
+            on_advance(elapsed)
+        if elapsed >= until:
+            component.api_stop = True
+
+    with patch("asyncio.sleep", side_effect=advance), patch.object(HypervoltAPI, "now_utc_exact", new_callable=PropertyMock, side_effect=lambda: start + datetime.timedelta(seconds=elapsed)):
+        run_async(component.start())
+
+
+def test_hypervolt_control_and_housekeeping_cadence():
+    """A published tariff change stops Car 1 at the midpoint using only the cached inputs."""
+    component = _scheduled_hypervolt(storage=_Storage())
+    ticks, housekeeping, writes, sign_ins = [], [], [], []
+    control_tick, publish_data, request = component.control_tick, component.publish_data, component.transport.request
+    authenticate = component.transport.authenticate
+
+    async def record_tick(now):
+        """Record entry to the real controller."""
+        ticks.append(elapsed)
+        await control_tick(now)
+
+    async def record_housekeeping():
+        """Record entry to the existing periodic publication."""
+        housekeeping.append(elapsed)
+        await publish_data()
+
+    async def acknowledge(charger_id, method, params):
+        """Simulate the WebSocket snapshot following an acknowledged stop."""
+        writes.append(elapsed)
+        result = await request(charger_id, method, params)
+        apply_snapshot(component.transport.chargers[charger_id], {"release_state": "released"})
+        return result
+
+    async def record_authentication(**kwargs):
+        """Record when a due token is renewed in the real housekeeping path."""
+        sign_ins.append(elapsed)
+        return await authenticate(**kwargs)
+
+    def plan_update(seconds):
+        """Publish a completed plan with the expensive current slot withdrawn."""
+        nonlocal elapsed
+        elapsed = seconds
+        if seconds == 20:
+            _publish_fresh_hypervolt_plan(component)
+            component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": PLAN_OUTSIDE})
+            component.transport.due = True
+
+    elapsed = 0
+    with (
+        patch.object(component, "control_tick", side_effect=record_tick),
+        patch.object(component, "publish_data", side_effect=record_housekeeping),
+        patch.object(component, "check_links", wraps=component.check_links) as check_links,
+        patch.object(component, "refresh_charger_list", wraps=component.refresh_charger_list) as refresh_list,
+        patch.object(component.transport, "authenticate", side_effect=record_authentication),
+        patch.object(component.transport, "request", side_effect=acknowledge),
+    ):
+        _run_hypervolt_schedule(component, 125, plan_update)
+    assert ticks == [0, 30, 60, 90, 120], ticks
+    assert housekeeping == [0, 60, 120], housekeeping
+    assert writes == [30], writes
+    assert sign_ins == [0, 60], sign_ins
+    assert refresh_list.await_args_list == [((0, True), {}), ((60, False), {}), ((120, False), {})]
+    assert check_links.await_count == 3
+    assert component.transport.count("authenticate") == 2 and component.transport.count("list_chargers") == 1
+    assert component.transport.count("connect") == 1 and component.transport.count("probe") == 0
+    assert component.explicit_car_assignment[:2] == (1, V3_ID)
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+
+
+def test_hypervolt_control_retries_at_one_minute():
+    """Delayed telemetry, a timeout and a refusal each keep the same-command retry interval."""
+    for failure in (None, HypervoltTimeoutError("reply lost"), HypervoltRefusedError("busy")):
+        component = _scheduled_hypervolt(storage=_Storage())
+        attempts = []
+        request = component.transport.request
+
+        async def record_request(charger_id, method, params):
+            """Record the attempted write and let the stub inject a transport error."""
+            attempts.append(elapsed)
+            return await request(charger_id, method, params)
+
+        def update(seconds):
+            """Withdraw the plan and confirm the stop only after its scheduled retry."""
+            nonlocal elapsed
+            elapsed = seconds
+            if seconds == 20:
+                _publish_fresh_hypervolt_plan(component)
+                component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": []})
+            elif seconds == 100:
+                apply_snapshot(component.transport.chargers[V3_ID], {"release_state": "released"})
+
+        elapsed = 0
+        component.transport.errors["request"] = failure
+        with patch.object(component.transport, "request", side_effect=record_request):
+            _run_hypervolt_schedule(component, 125, update)
+        assert attempts == [30, 90], (failure, attempts)
+        assert component.released_by_predbat == {V3_ID} and not component.pending_stops
+
+
+def test_hypervolt_control_serializes_slow_writes_and_shutdown():
+    """While a write is awaiting its reply, a user event can queue and shutdown can begin, but neither starts a second write."""
+    component = _scheduled_hypervolt(storage=_Storage())
+    request = component.transport.request
+    yield_to_loop = asyncio.sleep
+    elapsed = 0
+
+    async def slow_request(charger_id, method, params):
+        """Leave the automatic stop in flight while a user event and shutdown arrive."""
+        assert elapsed == 30
+        result = await request(charger_id, method, params)
+        await component.number_event(NUMBER, 10)
+        await yield_to_loop(0)
+        await yield_to_loop(0)
+        assert elapsed == 30 and len(_requests(component)) == 1
+        assert len(component.queued_events) == 1 and component.transport.count("close") == 0
+        await component.stop()
+        return result
+
+    def withdraw(seconds):
+        """Supply a completed plan that requires the automatic stop."""
+        nonlocal elapsed
+        elapsed = seconds
+        if seconds == 20:
+            _publish_fresh_hypervolt_plan(component)
+            component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": []})
+
+    with patch.object(component.transport, "request", side_effect=slow_request):
+        _run_hypervolt_schedule(component, 125, withdraw)
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+    assert component.transport.calls[-1] == ("close",) and not component.api_started
+
+
+def test_hypervolt_shutdown_before_stop_does_not_leave_pending_ownership():
+    """If shutdown begins while saving stop ownership, cancel the unsent stop and clear the ledger."""
+    store = _Storage()
+    component = _scheduled_hypervolt(storage=store)
+    save = store.save
+
+    async def save_during_shutdown(module, filename, data, **kwargs):
+        """Shut down between recording the new ownership and sending the stop."""
+        await save(module, filename, data, **kwargs)
+        if data.get("pending_stops"):
+            await component.stop()
+
+    def withdraw(seconds):
+        """Publish a completed plan requiring a stop at the next evaluation."""
+        if seconds == 20:
+            _publish_fresh_hypervolt_plan(component)
+            component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": []})
+
+    with patch.object(store, "save", side_effect=save_during_shutdown):
+        _run_hypervolt_schedule(component, 125, withdraw)
+    assert not _requests(component) and component.transport.calls[-1] == ("close",)
+    persisted = store.data[(HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)]
+    assert persisted["released"] == [] and "pending_stops" not in persisted
+
+
+def test_hypervolt_midpoint_leaves_manual_actions_and_read_only_to_housekeeping():
+    """Skip the midpoint with a queued manual pause or read-only mode; the manual pause bypasses retry throttling."""
+    charger = _charger(release_state="default", pilot_status="C", charging=True)
+    component = _scheduled_hypervolt(charger, storage=_Storage())
+    with patch.object(HypervoltAPI, "now_utc_exact", new=CONTROL_NOW):
+        assert run_async(component.run(0, True))
+    component.api_started = True
+    _publish_fresh_hypervolt_plan(component)
+    plan = "binary_sensor.predbat_car_charging_slot_1"
+    with patch.object(HypervoltAPI, "now_utc_exact", new=CONTROL_NOW + datetime.timedelta(minutes=5)):
+        component.base.set_state_wrapper(plan, "off", {"planned": []})
+        assert run_async(component.run(30, False))
+        assert component.pending_stops == {V3_ID}
+        run_async(component.switch_event(SWITCH, "turn_off"))
+        # A manual pause is dispatched on the minute even though the automatic stop was 30 seconds ago.
+        component.base.set_state_wrapper(plan, "on", {"planned": PLAN_INSIDE})
+        assert run_async(component.run(60, False))
+        assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})] * 2
+        assert not component.released_by_predbat
+        apply_snapshot(charger, {"release_state": "released"})
+
+        run_async(component.number_event(NUMBER, 10))
+        with patch.object(component, "control_tick", wraps=component.control_tick) as tick:
+            assert run_async(component.run(90, False))
+            tick.assert_not_awaited()
+            assert component.queued_events
+            assert run_async(component.run(120, False))
+            tick.assert_awaited_once()
+            assert not component.queued_events
+            component.base.args["set_read_only"] = True
+            tick.reset_mock()
+            assert run_async(component.run(150, False))
+            tick.assert_not_awaited()
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})] * 2 + [(V3_ID, "sync.apply", {"max_current": 10000})]
+
+
+def test_hypervolt_midpoint_waits_for_safe_startup_and_restored_stop():
+    """Startup backoff and incomplete plans defer control; a restored stop needs fresh confirmation."""
+    store = _Storage()
+    store.data[(HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)] = {"released": [V3_ID], "held_cars": {V3_ID: 1}, "pending_stops": [V3_ID]}
+    charger = _charger(release_state="default", pilot_status="C", charging=True)
+    component = _scheduled_hypervolt(charger, storage=store)
+    component.transport.errors["authenticate"] = HypervoltAuthError("startup unavailable")
+    ticks, writes = [], []
+    control_tick, request = component.control_tick, component.transport.request
+    elapsed = 0
+
+    async def record_tick(now):
+        """Record exactly when the control loop runs after sign-in."""
+        ticks.append(elapsed)
+        await control_tick(now)
+
+    async def record_request(charger_id, method, params):
+        """Record the moment Predbat resumes its own confirmed stop."""
+        writes.append(elapsed)
+        return await request(charger_id, method, params)
+
+    def update(seconds):
+        """Make the new plan and the delayed release state arrive separately."""
+        nonlocal elapsed
+        elapsed = seconds
+        if seconds == 140:
+            component.base.plan_valid = True
+            component.base.plan_last_updated = CONTROL_NOW + datetime.timedelta(minutes=7)
+        elif seconds == 195:
+            apply_snapshot(charger, {"release_state": "released"})
+
+    with patch.object(component, "control_tick", side_effect=record_tick), patch.object(component.transport, "request", side_effect=record_request):
+        _run_hypervolt_schedule(component, 215, update)
+    assert ticks == [120, 150, 180, 210], ticks
+    assert writes == [210] and _requests(component) == [(V3_ID, "sync.apply", {"release": False})]
+    assert store.data[(HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)]["released"] == []
+
+
+def test_hypervolt_scheduled_stop_rechecks_ownership():
+    """An intervening user, replacement or supplier takes priority over an unsent automatic stop."""
+    for change in ("supplier", "replacement", "queued", "during_save"):
+        store = _Storage()
+        component = _scheduled_hypervolt(storage=store)
+        save = store.save
+        writes = []
+        request = component.transport.request
+        elapsed = 0
+
+        async def record(*args):
+            """Record actual wire attempts, including any duplicate following a manual pause."""
+            writes.append(elapsed)
+            return await request(*args)
+
+        async def intervene(module, filename, data, **kwargs):
+            """Change ownership while the stop intent is being saved."""
+            await save(module, filename, data, **kwargs)
+            if elapsed == 30 and data.get("pending_stops"):
+                if change == "supplier":
+                    _set_supplier_dispatch(component, 1, CONTROL_NOW, CONTROL_NOW + datetime.timedelta(minutes=10))
+                elif change == "replacement":
+                    component.update_car_order([OTHER_ID])
+                elif change == "during_save":
+                    await component.switch_event(SWITCH, "turn_off")
+            return True
+
+        def advance(seconds):
+            """Let the manual stop snapshot lag its acknowledgement until after the full tick."""
+            nonlocal elapsed
+            elapsed = seconds
+            if seconds == 20:
+                _publish_fresh_hypervolt_plan(component)
+                component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": []})
+                if change == "queued":
+                    component.queued_events.append((component.switch_event_handler, SWITCH, "turn_off"))
+            elif seconds == 65 and change in ("queued", "during_save"):
+                apply_snapshot(component.transport.chargers[V3_ID], {"release_state": "released"})
+                component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "on", {"planned": PLAN_INSIDE})
+
+        with patch.object(store, "save", side_effect=intervene), patch.object(component.transport, "request", side_effect=record):
+            _run_hypervolt_schedule(component, 125, advance)
+        manual = change in ("queued", "during_save")
+        assert writes == ([60] if manual else []), (change, writes)
+        assert _requests(component) == ([(V3_ID, "sync.apply", {"release": True})] if manual else [])
+        assert not component.pending_stops and not component.released_by_predbat
+        assert not store.data.get((HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE), {}).get("released")
+
+
+def test_hypervolt_midpoint_requires_current_binding():
+    """A calculation started before rebind cannot authorise an intermediate tick, even with a newer timestamp."""
+    component = _scheduled_hypervolt(storage=_Storage())
+    base = component.base
+    base.charger_binding_version = base.planned_charger_binding_version = 0
+    writes = []
+    request = component.transport.request
+    elapsed = 0
+
+    async def record(*args):
+        """Record when the corrected plan first allows the stop."""
+        writes.append(elapsed)
+        return await request(*args)
+
+    def advance(seconds):
+        """Suspend the assignment, then publish an obsolete calculation before the current one."""
+        nonlocal elapsed
+        elapsed = seconds
+        if seconds == 20:
+            _set_supplier_dispatch(component, 1, CONTROL_NOW, CONTROL_NOW + datetime.timedelta(minutes=10), active=False)
+        elif seconds == 45:
+            base.args["octopus_intelligent_slot"] = ["binary_sensor.edf_vw_dispatch"]
+        elif seconds == 75:
+            _publish_fresh_hypervolt_plan(component)
+            base.plan_last_updated = CONTROL_NOW + datetime.timedelta(minutes=10)
+            base.planned_charger_binding_version = 1
+            base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": []})
+        elif seconds == 135:
+            base.plan_last_updated = CONTROL_NOW + datetime.timedelta(minutes=5)
+            base.planned_charger_binding_version = 2
+
+    with patch.object(component.transport, "request", side_effect=record):
+        _run_hypervolt_schedule(component, 155, advance)
+    assert component.explicit_car_version == 2 and writes == [150], (component.explicit_car_version, writes)
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+
+
+def test_hypervolt_legacy_and_default_cadence():
+    """Legacy Hypervolt still controls car zero, while the shared scheduler retains minute ticks elsewhere."""
+    from tests.test_component_base import TestComponent
+
+    other = TestComponent(MockBase())
+    with patch.object(other, "run", wraps=other.run) as runs:
+        _run_hypervolt_schedule(other, 125)
+        assert runs.await_args_list == [((0, True), {}), ((60, False), {}), ((120, False), {})]
+    component = _make_component([_charger(release_state="default", pilot_status="C", charging=True)], hypervolt_control=True)
+    component.local_tz = component.base.local_tz = CONTROL_TZ
+    component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot", "on", {"planned": PLAN_INSIDE})
+
+    def advance(seconds):
+        """Withdraw only the positional car's window between the two housekeeping runs."""
+        if seconds == 15:
+            component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot", "off", {"planned": []})
+
+    _run_hypervolt_schedule(component, 35, advance)
+    assert not component.explicit_car_index and _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+
+
 def test_explicit_car_wiring_and_control():
     """Car 1 follows its own fresh plan while Car 0 keeps its EDF dispatch and sensors."""
     charger = _charger(release_state="released", pilot_status="B")
@@ -3732,6 +4091,15 @@ def test_hypervolt(my_predbat=None):
     test_automatic_config_disabled()
     test_automatic_config_runs_once_per_order()
     test_automatic_config_api_2_info()
+    test_hypervolt_scheduled_stop_rechecks_ownership()
+    test_hypervolt_midpoint_requires_current_binding()
+    test_hypervolt_legacy_and_default_cadence()
+    test_hypervolt_control_and_housekeeping_cadence()
+    test_hypervolt_control_retries_at_one_minute()
+    test_hypervolt_control_serializes_slow_writes_and_shutdown()
+    test_hypervolt_shutdown_before_stop_does_not_leave_pending_ownership()
+    test_hypervolt_midpoint_leaves_manual_actions_and_read_only_to_housekeeping()
+    test_hypervolt_midpoint_waits_for_safe_startup_and_restored_stop()
     test_explicit_car_wiring_and_control()
     test_explicit_car_rejects_unsafe_assignments()
     test_explicit_car_cancellation_and_reassignment()

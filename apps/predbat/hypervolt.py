@@ -79,6 +79,7 @@ WS_HEARTBEAT_SECONDS = 30
 
 HYPERVOLT_STORAGE_MODULE = "hypervolt"
 HYPERVOLT_CONTROL_STATE = "control_state"
+HYPERVOLT_HOUSEKEEPING_SECONDS = 60
 
 # The charger list is re-read this often, to pick up a charger added to the account
 CHARGER_LIST_SECONDS = 30 * 60
@@ -895,6 +896,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
     still owes a release, which is saved so a restart can never strand a stopped charger.
     """
 
+    run_interval = 30
+
     def initialize(self, username, password, automatic=True, hypervolt_control=False, hypervolt_car_index=None):
         """Set up component state and the transport."""
         self.automatic = automatic
@@ -929,6 +932,10 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         # The force hold part of the last document saved, so charger_control_save() only writes when it changes
         self.force_state_saved = {}
         self.control_state_dirty = False
+        self.control_housekeeping_ready = False
+        self.control_seconds = None
+        self.event_seconds = None
+        self.control_command_attempts = {}
         self.release_announced = False
         self.refusal_warned = False
         self.transport = None
@@ -1001,14 +1008,30 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         return [charger for charger in self.ordered_chargers() if not is_stale(charger, now)]
 
     async def run(self, seconds, first):
-        """Keep the account signed in and the sockets healthy, then handle controls and publish."""
+        """Keep the existing housekeeping cycle and evaluate charging at its midpoint too."""
         if not self.transport:
             return False
-        # Every cycle until it succeeds: a read that failed at start-up must not lose the released list
-        await self.load_control_state()
-        if first:
-            self.enable_control()
         try:
+            if not first and seconds % HYPERVOLT_HOUSEKEEPING_SECONDS:
+                # The component awaits each run before starting another. Queued user actions
+                # still take priority at the next housekeeping run, before automatic control.
+                if (
+                    self.api_started
+                    and not self.api_stop
+                    and not self.fatal_error
+                    and self.control_housekeeping_ready
+                    and not self.queued_events
+                    and not self.transport.auth_failed
+                    and (self.storage is None or self.control_state_loaded)
+                    and not self.charger_control_read_only_now()
+                ):
+                    await self.evaluate_control(seconds)
+                return True
+            self.control_housekeeping_ready = False
+            # Every housekeeping cycle until it succeeds: a read that failed at startup must not lose the released list
+            await self.load_control_state()
+            if first:
+                self.enable_control()
             if first or self.transport.auth_failed or self.transport.token_due():
                 if not first and time.time() < self.auth_retry_at:
                     self.log("Error: hypervolt: sign in was refused, check hypervolt_username and hypervolt_password; next attempt in {} minutes".format(int((self.auth_retry_at - time.time()) / 60) + 1))
@@ -1032,13 +1055,17 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             if first:
                 await self.wait_for_first_message()
             await self.check_links(time.time())
-            await self.process_events()
+            self.event_seconds = seconds
+            try:
+                await self.process_events()
+            finally:
+                self.event_seconds = None
             await self.publish_data()
             if not self.explicit_car_index and self.automatic and self.car_order and self._auto_configured_order != self.car_order:
                 # Once per car order: at start-up, and again only when a charger is added
                 self.automatic_config()
                 self._auto_configured_order = list(self.car_order)
-            await self.control_tick(self.now_utc_exact)
+            await self.evaluate_control(seconds)
         except HypervoltAuthError as exc:
             self.log("Error: hypervolt: sign in failed, check hypervolt_username and hypervolt_password: {}".format(exc))
             return False
@@ -1055,8 +1082,17 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if not self.fresh_chargers(time.time()):
             self.log("Warn: hypervolt: no charger has sent anything for {} seconds".format(STALE_SECONDS))
             return False
+        self.control_housekeeping_ready = True
         self.update_success_timestamp()
         return True
+
+    async def evaluate_control(self, seconds):
+        """Evaluate the current plan and socket state, sharing the minute retry budget across both ticks."""
+        self.control_seconds = seconds
+        try:
+            await self.control_tick(self.now_utc_exact)
+        finally:
+            self.control_seconds = None
 
     def automatic_config(self):
         """Wire the charger entities into Predbat's car charging inputs, as per-car lists in car order.
@@ -1281,12 +1317,29 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         """Queue a select change for the run loop."""
         self.queued_events.append((self.select_event_handler, entity_id, value))
 
+    def control_retry_pending(self, charger, release):
+        """Keep automatic retries for the same hardware and wire command one minute apart."""
+        previous = self.control_command_attempts.get((charger.charger_id, release))
+        return self.control_seconds is not None and previous is not None and self.control_seconds - previous < HYPERVOLT_HOUSEKEEPING_SECONDS
+
     @writes
     async def send_command(self, charger, command):
         """Send a (method, params) command to a charger and wait for its reply."""
+        if self.api_stop or self.fatal_error:
+            raise ChargerControlDeferred("component is stopping")
         if self.explicit_car_index and self.charger_control_read_only_now():
             raise ChargerControlDeferred("Predbat is in read-only mode")
         method, params = command
+        if self.control_seconds is not None and self.queued_events:
+            raise ChargerControlDeferred("manual control queued")
+        # Manual actions bypass the retry guard, but still count as attempts. Otherwise
+        # a delayed snapshot can turn a user's pause into a second, Predbat-owned stop.
+        seconds = self.control_seconds if self.control_seconds is not None else self.event_seconds
+        if seconds is not None and method == "sync.apply" and "release" in params:
+            release = params["release"]
+            if self.control_retry_pending(charger, release):
+                raise ChargerControlDeferred()
+            self.control_command_attempts[(charger.charger_id, release)] = seconds
         return await self.transport.request(charger.charger_id, method, params)
 
     @writes
@@ -1574,6 +1627,9 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if charger.release_state == "released":
             # Already stopped - by Predbat before a restart, or by hand - so nothing to send
             return
+        stop = release_command(False)
+        if self.control_retry_pending(charger, stop[1]["release"]):
+            raise ChargerControlDeferred()
         self.log("Info: hypervolt: stopping {} for car {}".format(name, car_n))
         # Recorded and stored before it is sent: a stop whose reply is lost may still have been applied
         new_stop = key not in self.released_by_predbat
@@ -1583,12 +1639,12 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 self.held_cars[key] = car_n
                 self.pending_stops.add(key)
             saved = await self.save_control_state()
-            if self.explicit_car_index and (not saved or not self.charger_control_active or not self.charger_control_enabled or not self.explicit_stop_allowed(charger, car_n)):
+            if self.api_stop or self.fatal_error or self.queued_events or (self.explicit_car_index and (not saved or not self.charger_control_active or not self.charger_control_enabled or not self.explicit_stop_allowed(charger, car_n))):
                 # No command was sent. A pause observed during the storage await belongs to the user.
                 self.forget(charger)
                 raise ChargerControlDeferred()
         try:
-            await self.send_command(charger, release_command(False))
+            await self.send_command(charger, stop)
         except (HypervoltRefusedError, HypervoltDisconnectedError):
             # A refusal is definitive for this call; a timeout or a previous unconfirmed stop is not.
             if self.explicit_car_index and new_stop:

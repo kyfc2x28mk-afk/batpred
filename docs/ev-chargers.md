@@ -207,13 +207,24 @@ After an initial assignment, a restart or a change of binding, Predbat requests 
 
 With an idle planner and healthy components, allow up to 15 seconds for the planning callback and up to 30 seconds after calculation for the next eligible Hypervolt control check. Add the time spent calculating and running the components. This is independent of `calculate_plan_every`. A busy planner, failed calculation, stale telemetry or an unresolved conflict can delay control further. A stop request does not confirm that charging has stopped.
 
-When you pause using Predbat's Hypervolt charging switch, Predbat remembers that charger by hardware ID. An automatic plan, supplier hand-back or export hold cannot undo that pause. **Resume with the same switch** when it is safe to charge. A lost reply leaves the pause protected. If the switch is already on, use the explicit turn-on action. Check actual power independently. A pause request does not prove that the car stopped.
-
-A new permission report allowing charging can cause a further stop outside a planned window without giving Predbat ownership. Power updates alone cannot confirm permission. Predbat cannot identify every action taken in the Hypervolt app. Releasing a pause in that app does not clear a pause recorded through Predbat. Restart protection requires working storage. If storage is unavailable at start-up or the pause cannot be saved, check the warning and use the charger's own controls.
-
 If a stop times out, Predbat keeps its record across restarts. After a temporary conflict clears, the same charger can retry a due stop once a fresh plan is available. If a plan becomes invalid, Predbat can still stop a session it was controlling at the end of the last accepted window. It cannot start a new session from that cached plan.
 
 Keep the EDF dispatch sensor assigned to Car 0. Enable smart charging for Car 1 and set its maximum price, target and ready time as usual. Predbat can then plan Car 1 into eligible discounted windows, including EDF dispatch windows where the tariff applies to the household. Check with EDF that charging the second car during a dispatch receives that price.
+
+### Hypervolt manual pauses
+
+With either car order or an explicit index, turning off Predbat's Hypervolt **charging switch** records a pause for that charger. A plan, supplier hand-back or export hold cannot automatically resume it. A lost reply can leave this protection in place even if charging never stopped. Check actual power independently.
+
+The charging switch shows Hypervolt's last reported permission. Its attributes and the charger's status sensor show:
+
+- `release_state` is the reported permission (`default` allows charging and `released` means paused). It does not measure power.
+- `manual_pause_active` means Predbat remembers your pause and blocks automatic resume. It can be true even with the switch on. It is unknown while ownership loads. `manual_pause_recovery` gives the action for this charger.
+- `manual_command_error` explains a rejected or unconfirmed action until a successful manual command or component restart. Read-only mode and unloaded ownership block both switch actions. If Predbat cannot save a new pause, it does not send it. Check the charger immediately and use its own controls if necessary. Predbat does not retry a rejected switch action.
+- `ownership_storage` normally reads `ready`. Wait for `loading` or `save_pending` to clear before restarting. In particular, an acknowledged resume can still be waiting for a save. Predbat retries the save. With `memory_only`, protection cannot survive a restart.
+
+**To resume**, first make sure charging now is safe. In Home Assistant, open **Developer tools → Actions**, choose `switch.turn_on` and target the same `switch.predbat_hypervolt_<id>_charging`, even if it already shows on. This can start charging immediately. Only an acknowledged turn-on through this switch clears the recorded pause. Check that `manual_pause_active` is false and storage is ready.
+
+Resuming in the Hypervolt app, unplugging or waiting does not clear this record. If Hypervolt reports permission outside a slot, Predbat may stop the charger again and the next slot can be missed. Power updates alone cannot confirm permission. Predbat cannot identify every action taken in the Hypervolt app.
 
 ## myenergi Zappi direct integration
 

@@ -932,6 +932,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.held_cars = {}
         self.pending_stops = set()
         self.manual_pauses = set()
+        self.manual_command_errors = {}
         self.control_state_loaded = False
         # The force hold part of the last document saved, so charger_control_save() only writes when it changes
         self.force_state_saved = {}
@@ -1309,8 +1310,27 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 return charger
         return None
 
+    def manual_charge_block(self):
+        """Give the reason a manual charging request cannot be accepted right now."""
+        if self.api_stop or self.fatal_error:
+            return "component stopping, check charger status"
+        if self.charger_control_read_only_now():
+            return "read-only mode, use the charger controls if needed"
+        if self.storage is not None and not self.control_state_loaded:
+            return "charger ownership has not loaded, check storage"
+        return None
+
     async def switch_event(self, entity_id, service):
-        """Queue a switch service call for the run loop."""
+        """Reject blocked charging requests now, even if the gate could open before the next run."""
+        if service in ("turn_on", "turn_off") and entity_id.endswith("_charging") and entity_id != self.charger_control_guest_entity():
+            reason = self.manual_charge_block()
+            if reason:
+                message = "{} not sent, {}".format(service, reason)
+                charger = self.charger_for_entity(entity_id) if self.transport else None
+                if charger:
+                    self.manual_command_errors[charger.charger_id] = message
+                self.log("Warn: hypervolt: control command skipped: {}".format(message))
+                return
         self.queued_events.append((self.switch_event_handler, entity_id, service))
 
     async def number_event(self, entity_id, value):
@@ -1370,12 +1390,31 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         charger = self.charger_for_entity(entity_id)
         if not charger or not entity_id.endswith("_charging"):
             return
-        charge = service == "turn_on"
         key = charger.charger_id
-        if self.api_stop or self.fatal_error or self.charger_control_read_only_now():
-            raise ChargerControlDeferred("manual charge control unavailable during shutdown or read-only mode")
-        if self.storage is not None and not self.control_state_loaded:
-            raise ChargerControlDeferred("charger ownership has not loaded")
+        try:
+            await self.manual_charge(charger, entity_id, service == "turn_on")
+        except ChargerControlDeferred as exc:
+            self.manual_command_errors[key] = "{} not sent, {}".format(service, exc)
+            raise
+        except HypervoltDisconnectedError:
+            self.manual_command_errors[key] = "{} not sent, check charger connection".format(service)
+            raise
+        except HypervoltRefusedError:
+            self.manual_command_errors[key] = "{} refused, check charger status".format(service)
+            raise
+        except HypervoltError:
+            self.manual_command_errors[key] = "{} unconfirmed, check charger and actual power".format(service)
+            raise
+        else:
+            self.manual_command_errors.pop(key, None)
+
+    @writes
+    async def manual_charge(self, charger, entity_id, charge):
+        """Apply a queued charging switch action, rechecking eligibility before the write."""
+        key = charger.charger_id
+        reason = self.manual_charge_block()
+        if reason:
+            raise ChargerControlDeferred(reason)
         new_pause = not charge and key not in self.manual_pauses
         if new_pause:
             # Persist the intent before sending. Keep the old owner until we know
@@ -1383,11 +1422,12 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.manual_pauses.add(key)
             if not await self.save_control_state():
                 self.manual_pauses.remove(key)
-                raise ChargerControlDeferred("manual pause not sent, could not save charger ownership")
+                raise ChargerControlDeferred("could not save charger ownership, check storage")
         waiting = charger.awaiting_pause_snapshot
         try:
-            if self.api_stop or self.fatal_error or self.charger_control_read_only_now() or self.charger_for_entity(entity_id) is not charger:
-                raise ChargerControlDeferred("charger or control eligibility changed")
+            reason = self.manual_charge_block()
+            if reason or self.charger_for_entity(entity_id) is not charger:
+                raise ChargerControlDeferred(reason or "charger changed, check the selected switch")
             self.log("Info: hypervolt: {} charging on {}".format("allowing" if charge else "stopping", charger.name or key))
             if not charge:
                 charger.awaiting_pause_snapshot = True
@@ -1455,6 +1495,20 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         name = charger.name.strip()
         label = name if "hypervolt" in name.lower() else ("Hypervolt {}".format(name) if name else "Hypervolt")
         attributes["friendly_name"] = attributes["friendly_name"].replace("Hypervolt", label, 1)
+        if key in ("status", "charging_switch"):
+            # Permission is telemetry. A remembered pause independently prevents automatic resume.
+            if self.storage is None:
+                storage = "memory_only"
+            elif not self.control_state_loaded:
+                storage = "loading"
+            else:
+                storage = "save_pending" if self.control_state_dirty else "ready"
+            paused = charger.charger_id in self.manual_pauses if storage != "loading" else None
+            attributes["release_state"] = charger.release_state
+            attributes["ownership_storage"] = storage
+            attributes["manual_pause_active"] = paused
+            attributes["manual_pause_recovery"] = "Automatic resume blocked. When safe to charge, call switch.turn_on on switch.{}_charging even if already on.".format(self.entity_prefix(charger)) if paused else None
+            attributes["manual_command_error"] = self.manual_command_errors.get(charger.charger_id)
         return attributes
 
     async def publish_data(self):
@@ -1473,7 +1527,6 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                     "name": charger.name,
                     "firmware_version": charger.firmware_version,
                     "api_version": charger.api_version,
-                    "release_state": charger.release_state,
                     "pilot_status": charger.pilot_status,
                     "lock_state": charger.lock_state,
                     "features": charger.features,

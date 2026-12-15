@@ -2611,6 +2611,162 @@ def test_manual_pause_hardware_and_storage():
     assert not restarted.control_state_dirty and "manual_pauses" not in storage.data[key]
 
 
+def _manual_pause_attributes(component, charger_id=V3_ID):
+    """Read the published switch and check the status sensor gives the same guidance."""
+    run_async(component.publish_data())
+    switch = component.base.entities["switch.predbat_hypervolt_{}_charging".format(charger_id)]
+    status = component.base.entities["sensor.predbat_hypervolt_{}_status".format(charger_id)]
+    attrs = switch["attributes"]
+    for key in ("release_state", "manual_pause_active", "manual_pause_recovery", "manual_command_error", "ownership_storage"):
+        assert attrs[key] == status["attributes"][key], key
+    assert switch["state"] == ("on" if attrs["release_state"] == "default" else "off")
+    return attrs
+
+
+def test_manual_pause_visible_recovery():
+    """A vendor resume or interruption before transmission leaves a visible block until an acknowledged switch action."""
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    now = CONTROL_NOW + datetime.timedelta(minutes=5)
+    for car in (0, 1):
+        options = {"hypervolt_car_index": car} if car else {}
+        slot = "binary_sensor.predbat_car_charging_slot" + ("_1" if car else "")
+        for interrupted in (False, True):
+            storage = _Storage()
+            charger = _charger(release_state="default", pilot_status="C")
+            component = _control_component({car: PLAN_OUTSIDE}, [charger], storage=storage, **options)
+            if interrupted:
+                # Stop execution at the transport boundary after the real write-ahead save.
+                with patch.object(component.transport, "request", side_effect=asyncio.CancelledError):
+                    try:
+                        _manual_hypervolt_switch(component, "turn_off")
+                    except asyncio.CancelledError:
+                        pass
+                    else:
+                        raise AssertionError("Did not reach the transport")
+                assert not _requests(component)
+                # Only the ledger survives, not the previous socket's snapshot wait.
+                charger = _charger(release_state="default", pilot_status="C")
+                component = _control_component({car: PLAN_OUTSIDE}, [charger], storage=storage, **options)
+            else:
+                _manual_hypervolt_switch(component, "turn_off")
+                apply_snapshot(charger, {"release_state": "released"})
+            assert storage.data[key]["manual_pauses"] == [V3_ID]
+            if car:
+                _tick_at(component, CONTROL_NOW)
+                _publish_fresh_hypervolt_plan(component)
+            if not interrupted:
+                _tick_at(component, now)
+                apply_snapshot(charger, {"release_state": "default"})  # The app allows charging again
+            attrs = _manual_pause_attributes(component)
+            assert attrs["release_state"] == "default" and attrs["manual_pause_active"] is True
+            assert "switch.turn_on" in attrs["manual_pause_recovery"] and SWITCH in attrs["manual_pause_recovery"]
+            _tick_at(component, now)
+            stops = [(V3_ID, "sync.apply", {"release": True})] * (1 if interrupted else 2)
+            assert _requests(component) == stops and not component.released_by_predbat
+            apply_snapshot(charger, {"release_state": "released"})
+            component.base.set_state_wrapper(slot, "on", {"planned": PLAN_INSIDE})
+            _tick_at(component, now + datetime.timedelta(minutes=3))
+            assert _requests(component) == stops
+            assert _manual_pause_attributes(component)["manual_pause_active"] is True
+            apply_pilot(charger, {"pilot_status": "A"})
+            _tick_at(component, now + datetime.timedelta(minutes=4))
+            apply_pilot(charger, {"pilot_status": "B"})
+            if interrupted:
+                apply_snapshot(charger, {"release_state": "default"})
+            attrs = _manual_pause_attributes(component)
+            assert attrs["manual_pause_active"] is True and (attrs["release_state"] == "default") == interrupted
+            _manual_hypervolt_switch(component, "turn_on")
+            assert _requests(component) == stops + [(V3_ID, "sync.apply", {"release": False})]
+            assert not storage.data[key].get("manual_pauses")
+            apply_snapshot(charger, {"release_state": "default"})
+            component = _control_component({car: PLAN_OUTSIDE}, [charger], storage=storage, **options)
+            attrs = _manual_pause_attributes(component)
+            assert attrs["manual_pause_active"] is False and not attrs["manual_pause_recovery"]
+            if car:
+                _tick_at(component, CONTROL_NOW)
+                _publish_fresh_hypervolt_plan(component)
+            _tick_at(component, now)
+            assert component.released_by_predbat == {V3_ID}
+            apply_snapshot(charger, {"release_state": "released"})
+            component.base.set_state_wrapper(slot, "on", {"planned": PLAN_INSIDE})
+            _tick_at(component, now + datetime.timedelta(minutes=1))
+            assert _requests(component) == [(V3_ID, "sync.apply", {"release": True}), (V3_ID, "sync.apply", {"release": False})]
+
+
+def test_manual_switch_gate_timing():
+    """An unavailable action must not become a start when the gate opens before the queue runs, or pass a newly closed gate."""
+    for car in (0, 1):
+        for gate in ("read-only", "ownership"):
+            for blocked_at_arrival in (True, False):
+                storage = _Storage()
+                component = _control_component({}, [_charger(release_state="released")], storage=storage, **({"hypervolt_car_index": car} if car else {}))
+                component.base.args["set_read_only"] = blocked_at_arrival and gate == "read-only"
+                component.control_state_loaded = not (blocked_at_arrival and gate == "ownership")
+                run_async(component.switch_event(SWITCH, "turn_on"))
+                component.base.args["set_read_only"] = not blocked_at_arrival and gate == "read-only"
+                component.control_state_loaded = blocked_at_arrival or gate != "ownership"
+                run_async(component.process_events())
+                component.base.args["set_read_only"] = False
+                run_async(component.load_control_state())
+                run_async(component.process_events())
+                assert not _requests(component) and not component.queued_events, (car, gate, blocked_at_arrival)
+                error = _manual_pause_attributes(component)["manual_command_error"]
+                assert "turn_on" in error and gate in error
+
+
+def test_manual_switch_rejection_visible():
+    """Explain rejected pauses for this hardware only, drop them and clear the error only after a successful action."""
+    for options in ({}, {"hypervolt_car_index": 1}):
+        for reason in ("read-only", "ownership", "storage"):
+            storage = _Storage()
+            chargers = [_charger(release_state="default")] if options else [_charger(release_state="default"), _charger(OTHER_ID)]
+            component = _control_component({}, chargers, storage=storage, **options)
+            component.base.args["set_read_only"] = reason == "read-only"
+            component.control_state_loaded = reason != "ownership"
+            with patch.object(storage, "save", return_value=False) as save:
+                _manual_hypervolt_switch(component, "turn_off")
+                assert save.await_count == int(reason == "storage")
+            attrs = _manual_pause_attributes(component)
+            assert attrs["manual_pause_active"] is (None if reason == "ownership" else False)
+            error = attrs["manual_command_error"]
+            assert "turn_off" in error and reason in error and "not sent" in error
+            if not options:
+                assert not _manual_pause_attributes(component, OTHER_ID)["manual_command_error"]
+            component.base.args["set_read_only"] = False
+            run_async(component.load_control_state())
+            run_async(component.process_events())
+            assert not _requests(component) and not component.manual_pauses and not component.queued_events
+            assert _manual_pause_attributes(component)["manual_command_error"] == error
+            _manual_hypervolt_switch(component, "turn_off")
+            assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+            assert not _manual_pause_attributes(component)["manual_command_error"]
+
+
+def test_manual_resume_feedback():
+    """Show uncertain outcomes separately from an acknowledged resume awaiting storage. Retry only persistence."""
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    for options in ({}, {"hypervolt_car_index": 1}):
+        storage = _Storage()
+        component = _control_component({}, storage=storage, **options)
+        _manual_hypervolt_switch(component, "turn_off")
+        for failure, reason in ((HypervoltDisconnectedError, "not sent"), (HypervoltRefusedError, "refused"), (HypervoltTimeoutError, "unconfirmed")):
+            component.transport.errors["request"] = failure("private transport detail")
+            _manual_hypervolt_switch(component, "turn_on")
+            attrs = _manual_pause_attributes(component)
+            assert attrs["manual_pause_active"] and reason in attrs["manual_command_error"]
+            assert "private transport detail" not in attrs["manual_command_error"]
+        with patch.object(storage, "save", return_value=False):
+            _manual_hypervolt_switch(component, "turn_on")
+        attrs = _manual_pause_attributes(component)
+        assert not attrs["manual_pause_active"] and not attrs["manual_command_error"]
+        assert attrs["ownership_storage"] == "save_pending" and storage.data[key]["manual_pauses"] == [V3_ID]
+        sent = _requests(component)
+        component.base.args["set_read_only"] = True
+        _tick_at(component, CONTROL_NOW)
+        assert _manual_pause_attributes(component)["ownership_storage"] == "ready"
+        assert not storage.data[key].get("manual_pauses") and _requests(component) == sent
+
+
 def test_hypervolt_disconnected_retry_and_allow_spacing():
     """A link down at 30s cannot consume the 60s pass. Possibly transmitted requests do count."""
     for allow in (False, True):
@@ -4384,6 +4540,10 @@ def test_hypervolt(my_predbat=None):
     test_manual_pause_export_and_supplier()
     test_manual_pause_interrupted_transfer()
     test_manual_pause_hardware_and_storage()
+    test_manual_pause_visible_recovery()
+    test_manual_switch_gate_timing()
+    test_manual_switch_rejection_visible()
+    test_manual_resume_feedback()
     test_hypervolt_disconnected_retry_and_allow_spacing()
     test_hypervolt_command_boundary()
     test_hypervolt_midpoint_independent_gates()

@@ -205,7 +205,11 @@ With `hypervolt_car_index` set, **read-only mode sends no charger commands**. Th
 
 After an initial assignment, a restart or a change of binding, Predbat requests a new plan. Only a calculation that started with the current binding can enable planned charging. This also applies when the previous and new plans display the same five-minute timestamp.
 
-With an idle planner and healthy components, allow up to 15 seconds for the planning callback and up to 60 seconds after calculation for the next Hypervolt control check. Add the time spent calculating and running the components. This is independent of `calculate_plan_every`. A busy planner, failed calculation, stale telemetry or an unresolved conflict can delay control further. A stop request does not confirm that charging has stopped.
+With an idle planner and healthy components, allow up to 15 seconds for the planning callback and up to 30 seconds after calculation for the next eligible Hypervolt control check. Add the time spent calculating and running the components. This is independent of `calculate_plan_every`. A busy planner, failed calculation, stale telemetry or an unresolved conflict can delay control further. A stop request does not confirm that charging has stopped.
+
+When you pause using Predbat's Hypervolt charging switch, Predbat remembers that charger by hardware ID. An automatic plan, supplier hand-back or export hold cannot undo that pause. **Resume with the same switch** when it is safe to charge. A lost reply leaves the pause protected. If the switch is already on, use the explicit turn-on action. Check actual power independently. A pause request does not prove that the car stopped.
+
+A new permission report allowing charging can cause a further stop outside a planned window without giving Predbat ownership. Power updates alone cannot confirm permission. Predbat cannot identify every action taken in the Hypervolt app. Releasing a pause in that app does not clear a pause recorded through Predbat. Restart protection requires working storage. If storage is unavailable at start-up or the pause cannot be saved, check the warning and use the charger's own controls.
 
 If a stop times out, Predbat keeps its record across restarts. After a temporary conflict clears, the same charger can retry a due stop once a fresh plan is available. If a plan becomes invalid, Predbat can still stop a session it was controlling at the end of the last accepted window. It cannot start a new session from that cached plan.
 

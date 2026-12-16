@@ -358,6 +358,7 @@ Grep for the named symbol rather than trusting a line number.
 
 ### Hypervolt (`hypervolt.py`)
 
+- **Cancellation before a STOP goes out.** Interrupt the save at the lock, before writing or before returning. Check for a second wait in cleanup with a dirty ledger. A pending marker may already be on disk but cannot identify who paused a charger. Verify the marker again at the retry, and inspect the switch after an app pause. For export, end the hold before any retry and check for an unwanted release. See `test_hypervolt_cancelled_stop_preparation`.
 - **Repeat STOP before settlement.** Resume in the app after a confirmed stop while the planner is busy. Inspect the file at the next STOP, before its reply. A refusal must undo only the marker that attempt added. See `test_hypervolt_repeat_stop_ownership` (PR #6716 follow-up).
 - **A fresh permission cannot identify the writer.** Lose a STOP reply, then observe a pause before settlement and after two boots. Check `ownership_uncertain` in all three cases, including export. Compare with a positive reply and observed pause before restart. See `test_hypervolt_lost_reply_round_trip` (PR #6716 follow-up).
 - **A user pause can arrive during a resume or shutdown.** Check every save of `manual_stop_due`, then reconstruct the component and inspect its first eligible command. Verify charging separately with a power reading. A saved pause alone cannot stop the car. (PR #6716 follow-up)

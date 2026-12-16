@@ -230,6 +230,8 @@ Resuming in the Hypervolt app, unplugging or waiting does not clear this record.
 
 Predbat saves a stop request before sending it. A pending stop needs a positive reply and a fresh observation of the pause before Predbat can confirm its own stop. A confirmed, saved stop can resume under the usual plan and hand-back rules.
 
+If saving the stop is interrupted, Predbat checks permission and saves again before retrying. A pause reported before the retry cannot confirm that Predbat stopped the charger. For an ordinary planned stop, this can require manual recovery even without a restart. Ending an export hold cannot undo a user pause on the strength of an interrupted save.
+
 If a stop may have reached the charger and the reply is lost, Predbat immediately blocks automatic resumption on that charger. This applies during the same session and after a restart, including stops for export. Seeing a paused charger cannot tell Predbat who paused it. Restarting before confirmation can also leave an uncertain record, even if the request never left Predbat. A definite refusal or disconnection before sending creates no new right to resume.
 
 A user pause saved during shutdown can still require a stop after restart. Predbat waits for a fresh permission report and a safe opportunity to finish it. Check independent power readings while waiting. If storage failed, check the actual charger and resolve the fault before relying on recovery.
@@ -418,7 +420,7 @@ Wherever Predbat drives the charger with **switch.predbat_octopus_intelligent_ch
 
 ### Restarts and charger control
 
-For the GivEnergy, myenergi, Ohme, Wallbox and Hypervolt chargers, Predbat saves which chargers it has stopped, alongside the control switch. Turning off control or enabling guest charging requests a hand-back. Read-only mode normally does the same. For [an explicitly assigned Hypervolt](#assigning-one-hypervolt-to-a-different-car), read-only blocks all charger writes, including hand-back. If Octopus Intelligent now drives that charger, Predbat hands it to Octopus instead of starting it. A restart on its own releases nothing, so it does not interrupt a charge. A stop is saved before it is sent, so one whose reply was lost is released like any other. With `myenergi_enable_controls` off Predbat never writes to a Zappi, so it is not released either.
+For the GivEnergy, myenergi, Ohme, Wallbox and Hypervolt chargers, Predbat saves which chargers it has stopped, alongside the control switch. Turning off control or enabling guest charging requests a hand-back. Read-only mode normally does the same. For [an explicitly assigned Hypervolt](#assigning-one-hypervolt-to-a-different-car), read-only blocks all charger writes, including hand-back. If Octopus Intelligent now drives that charger, Predbat hands it to Octopus instead of starting it. A restart on its own releases nothing, so it does not interrupt a charge. For Hypervolt, a lost stop reply blocks automatic release until [manual recovery](#hypervolt-recovery-after-interruption). With `myenergi_enable_controls` off Predbat never writes to a Zappi, so it is not released either.
 
 ### Guest charging
 

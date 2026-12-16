@@ -934,6 +934,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.released_by_predbat = set()
         self.held_cars = {}
         self.pending_stops = set()
+        # These pending stops may be on disk, but this session knows they were never sent.
+        self.interrupted_stops = set()
         # A permission snapshot cannot identify the sender of an unanswered STOP.
         self.stops_in_flight = set()
         self.uncertain_stops = set()
@@ -1618,6 +1620,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.released_by_predbat.remove(key)
             self.held_cars.pop(key, None)
             self.pending_stops.discard(key)
+            self.interrupted_stops.discard(key)
             self.control_state_dirty = True
         hold = self.charger_control_force_holds.get(key)
         if hold and hold.get("saved") != {"release_state": "released"}:
@@ -1799,6 +1802,23 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.log("Warn: hypervolt: " + message)
         if self.get_arg("set_event_notify", False):
             self.call_notify(message)
+
+    async def save_stop_preparation(self, key, *, hold=None):
+        """A cancelled save may have reached disk, but it cannot have sent the STOP."""
+        try:
+            return await self.save_control_state()
+        except asyncio.CancelledError:
+            # Leave the file intact. Do not wait again on the same blocked writer
+            # in this tick's cleanup, even if another change already needs saving.
+            self.stop_save_cancelled = True
+            self.control_state_dirty = True
+            if hold is None:
+                self.interrupted_stops.add(key)
+            else:
+                # A prepared export hold must save again before sending and has
+                # no authority to undo a pause the user applies in the meantime.
+                hold["saved"] = {"prepared": True}
+            raise
 
     @writes
     async def send_owned_stop(self, charger):
@@ -2031,15 +2051,19 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.released_by_predbat.add(key)
             self.held_cars[key] = car_n
         try:
-            if new_stop or new_pending:
+            retry = key in self.interrupted_stops
+            if new_stop or new_pending or retry:
                 self.pending_stops.add(key)
-                saved = await self.save_control_state()
+                saved = await self.save_stop_preparation(key)
+                if retry and (self.storage is None or not self.charger_control_active or not self.charger_control_enabled or not self.permission_fresh(charger)):
+                    raise ChargerControlDeferred("waiting for storage and fresh charger permission")
                 changed = self.explicit_car_index and (not self.charger_control_active or not self.charger_control_enabled or not self.explicit_stop_allowed(charger, car_n))
                 if not self.explicit_car_index:
                     changed = self.manual_charge_block() or self.manual_car(charger) != car_n or charger.release_state == "released" or self.charger_control_guest or self.charger_control_octopus_drives_charger(car_n) is True
                 if self.api_stop or self.fatal_error or self.queued_events or not saved or changed:
                     raise ChargerControlDeferred()
             await self.send_owned_stop(charger)
+            self.interrupted_stops.discard(key)
         except (ChargerControlDeferred, HypervoltRefusedError, HypervoltDisconnectedError):
             # Undo only this attempt. An earlier pending STOP may still land.
             if new_stop:
@@ -2059,6 +2083,12 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if key not in self.pending_stops:
             return False
         if charger.release_state != "released" or not self.permission_fresh(charger):
+            return True
+        if key in self.interrupted_stops:
+            # An external pause before a successful retry proves nothing about ownership.
+            self.interrupted_stops.discard(key)
+            self.uncertain_stops.add(key)
+            self.report_uncertain_stop()
             return True
         self.pending_stops.remove(key)
         self.control_state_dirty = True
@@ -2167,7 +2197,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             if prepared or reassert:
                 hold["stopped"] = False
                 hold["saved"] = {"release_state": "default"}
-                if not await self.save_control_state() or not self.charger_control_force_hold_wanted() or charger.release_state != "default":
+                if not await self.save_stop_preparation(charger.charger_id, hold=hold) or not self.charger_control_force_hold_wanted() or charger.release_state != "default":
                     raise ChargerControlDeferred()
                 if self.transport.chargers.get(charger.charger_id) is not charger or charger.charger_id not in self.listed_charger_ids or (self.explicit_car_index and not self.explicit_stop_allowed(charger, hold["car"])):
                     raise ChargerControlDeferred()
@@ -2218,6 +2248,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.released_by_predbat.discard(charger.charger_id)
             self.held_cars.pop(charger.charger_id, None)
             self.pending_stops.discard(charger.charger_id)
+            self.interrupted_stops.discard(charger.charger_id)
             self.control_state_dirty = True
 
     def sync_held(self):
@@ -2311,6 +2342,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
 
         With control off, continue trying eligible hand-backs for stops Predbat owns.
         """
+        self.stop_save_cancelled = False
         try:
             for key in sorted(self.manual_stop_due & self.manual_pauses):
                 charger = self.transport.chargers.get(key)
@@ -2365,7 +2397,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 self.sync_held()
                 await self.guarded(self.charger_control_release())
         finally:
-            if self.control_state_dirty:
+            if self.control_state_dirty and not self.stop_save_cancelled:
                 await self.save_control_state()
 
     async def final(self):

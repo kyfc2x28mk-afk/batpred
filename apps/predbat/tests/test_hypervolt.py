@@ -2527,7 +2527,12 @@ def test_manual_pause_definite_failure():
             _manual_hypervolt_switch(component, "turn_off")
         assert len(_requests(component)) == int(isinstance(failure, Exception))
         assert component.pending_stops == component.released_by_predbat == {V3_ID}
-        assert storage.data[key]["pending_stops"] == [V3_ID] and not storage.data[key].get("manual_pauses")
+        assert storage.data[key]["pending_stops"] == [V3_ID]
+        if failure == "shutdown":
+            # A successful save interrupted before delivery is not a rejection.
+            assert storage.data[key]["manual_pauses"] == storage.data[key]["manual_stop_due"] == [V3_ID]
+        else:
+            assert not storage.data[key].get("manual_pauses") and not storage.data[key].get("manual_stop_due")
         assert not component.manual_pauses
 
 
@@ -4774,11 +4779,171 @@ def test_hypervolt_uncertain_current_plan_and_peer():
     assert V3_ID not in component.pending_stops and V3_ID not in component.released_by_predbat
 
 
+def test_hypervolt_shutdown_preserves_accepted_pause():
+    """Check every file write and the replacement's first eligible command, including shutdown inside admission."""
+    import tempfile
+    from storage import StorageLocalFiles
+
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    for prior in (False, True):
+        for during in (True, False):
+            for fatal in (False, True):
+                with tempfile.TemporaryDirectory() as directory:
+                    store = StorageLocalFiles(directory, print)
+                    if prior:
+                        assert run_async(store.save(*key, {"manual_pauses": [V3_ID]}))
+                    device = _charger(release_state="released" if prior else "default", pilot_status="C", charging=not prior)
+                    component = _control_component({1: PLAN_INSIDE}, [device], storage=store, hypervolt_car_index=1)
+                    records = []
+                    save = store.save
+                    request = component.transport.request
+
+                    def stop_component():
+                        """Signal shutdown from inside the outstanding callback."""
+                        if fatal:
+                            component.fatal_error_occurred()
+                        else:
+                            component.api_stop = True
+
+                    async def journal(*args):
+                        """Observe each durable document before returning its receipt."""
+                        assert await save(*args)
+                        records.append(await store.load(*key))
+                        if during:
+                            stop_component()
+                        return True
+
+                    async def in_flight(*args):
+                        """Admit a pause behind a transmitted ALLOW or a current adjustment."""
+                        reply = await request(*args)
+                        await component.switch_event(SWITCH, "turn_off")
+                        if not during:
+                            stop_component()
+                        apply_snapshot(device, {"release_state": "default"})
+                        apply_session(device, {"charging": True})
+                        return reply
+
+                    if prior:
+                        run_async(component.switch_event(SWITCH, "turn_on"))
+                    else:
+                        run_async(component.number_event(NUMBER, 10))
+                    with patch.object(store, "save", side_effect=journal), patch.object(component.transport, "request", side_effect=in_flight):
+                        run_async(component.process_events())
+                        run_async(component.process_events())
+                    assert _requests(component) == [(V3_ID, "sync.apply", {"release": False} if prior else {"max_current": 10000})]
+                    assert records and all(s.get("manual_pauses") == s.get("manual_stop_due") == [V3_ID] for s in records), (prior, during, fatal, records)
+                    assert not component.pause_saves
+                    # A new request made after shutdown has begun cannot undo the accepted one.
+                    run_async(component.switch_event(SWITCH, "turn_on"))
+                    assert not component.queued_events and "stopping" in component.manual_command_errors[V3_ID]
+                    fresh = _charger(release_state=device.release_state, pilot_status="C", charging=device.charging)
+                    boot = _control_component({1: PLAN_INSIDE}, [fresh], storage=StorageLocalFiles(directory, print), hypervolt_car_index=1)
+                    boot.base.args["set_read_only"] = True
+                    _tick_at(boot, CONTROL_NOW)
+                    assert not _requests(boot) and boot.manual_stop_due == {V3_ID}
+                    boot.base.args["set_read_only"] = False
+                    _tick_at(boot, CONTROL_NOW)
+                    assert _requests(boot) == [(V3_ID, "sync.apply", {"release": True})]
+                    latest = run_async(store.load(*key))
+                    assert latest["manual_pauses"] == [V3_ID] and not latest.get("manual_stop_due")
+                    apply_snapshot(fresh, {"release_state": "released"})
+                    apply_session(fresh, {"charging": False})
+                    _publish_fresh_hypervolt_plan(boot)
+                    _tick_at(boot, boot.base.plan_last_updated)
+                    assert len(_requests(boot)) == 1 and boot.manual_pauses == {V3_ID}
+
+
+def test_hypervolt_pause_save_barrier():
+    """The pending journal must block its own STOP and any queued follower without waiting on itself."""
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    store = _Storage([])
+    store.data[key] = {"manual_pauses": [V3_ID]}
+    component = _control_component({}, storage=store)
+    save = store.save
+
+    async def scenario():
+        """Run a real concurrent consumer while the journal waits."""
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def saving(*args):
+            """Release the receipt only after inspecting the independent consumer."""
+            entered.set()
+            await finish.wait()
+            return await save(*args)
+
+        with patch.object(store, "save", side_effect=saving) as writer:
+            admission = asyncio.create_task(component.switch_event(SWITCH, "turn_off"))
+            await entered.wait()
+            await component.number_event(NUMBER, 10)
+            consumer = asyncio.create_task(component.process_events())
+            await asyncio.sleep(0)
+            before = (_requests(component), writer.await_count, len(component.queued_events), consumer.done())
+            finish.set()
+            await asyncio.gather(admission, consumer)
+            assert before == ([], 1, 2, True), before
+
+    run_async(scenario())
+    assert store.data[key]["manual_stop_due"] == [V3_ID]
+    run_async(component.process_events())
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True}), (V3_ID, "sync.apply", {"max_current": 10000})]
+    assert not component.queued_events and "manual_stop_due" not in store.data[key]
+
+
+def test_hypervolt_rediscovered_pause_rechecks_save():
+    """The fallback journal on rediscovery must recheck read-only before sending a pause."""
+    store = _Storage()
+    component = _control_component({}, storage=store)
+    unit = component.transport.chargers.pop(V3_ID)
+    run_async(component.switch_event(SWITCH, "turn_off"))
+    assert component.queued_events and not component.manual_stop_due
+    component.transport.chargers[V3_ID] = unit
+    save = store.save
+
+    async def disable(*args):
+        """Change permissions during the fallback save."""
+        result = await save(*args)
+        component.base.args["set_read_only"] = True
+        return result
+
+    with patch.object(store, "save", side_effect=disable):
+        run_async(component.process_events())
+    assert _requests(component) == [], _requests(component)
+    assert not component.manual_pauses and not store.data[HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE].get("manual_pauses")
+    assert "read-only" in component.manual_command_errors[V3_ID]
+
+
+def test_hypervolt_shutdown_during_rediscovered_pause():
+    """An event whose hardware is first resolved during dispatch still needs a durable STOP."""
+    store = _Storage([])
+    component = _control_component({}, storage=store)
+    unit = component.transport.chargers.pop(V3_ID)
+    run_async(component.switch_event(SWITCH, "turn_off"))
+    component.transport.chargers[V3_ID] = unit
+    save = store.save
+
+    async def shutdown(*args):
+        """Finish the fallback write before returning to a stopping component."""
+        await save(*args)
+        component.api_stop = True
+
+    with patch.object(store, "save", side_effect=shutdown):
+        run_async(component.process_events())
+    assert _requests(component) == []
+    assert store.log and all(state.get("manual_stop_due") == [V3_ID] for _, state in store.log), store.log
+    boot = _control_component({0: PLAN_INSIDE}, storage=store)
+    _tick_at(boot, CONTROL_NOW)
+    assert _requests(boot) == [(V3_ID, "sync.apply", {"release": True})]
+
+
 def test_hypervolt(my_predbat=None):
     """Run every Hypervolt test."""
     print("=" * 70)
     print("Hypervolt tests")
     print("=" * 70)
+    test_hypervolt_shutdown_preserves_accepted_pause()
+    test_hypervolt_pause_save_barrier()
+    test_hypervolt_rediscovered_pause_rechecks_save()
+    test_hypervolt_shutdown_during_rediscovered_pause()
     test_api_version_from_id()
     test_sign_in()
     test_token_reused_then_refreshed()

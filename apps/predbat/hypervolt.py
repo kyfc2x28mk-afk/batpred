@@ -1373,6 +1373,10 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 saved = await self.save_control_state()
                 if not saved:
                     reason = "could not save charger ownership, check storage"
+                elif self.api_stop or self.fatal_error:
+                    # The journal accepted this pause. Keep it queued so an older
+                    # ALLOW returning during shutdown cannot erase the receipt.
+                    return
                 else:
                     reason = self.manual_charge_block()
                     if self.charger_for_entity(entity_id) is not charger or key not in self.listed_charger_ids:
@@ -1545,7 +1549,9 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         key = charger.charger_id
         reason = self.manual_charge_block()
         if reason:
-            if not charge and key in self.manual_stop_due and not self.pause_queued(entity_id):
+            # Stopping interrupts delivery of an accepted pause. Only a live
+            # rejection (for example read-only) should withdraw the request.
+            if not (self.api_stop or self.fatal_error) and not charge and key in self.manual_stop_due and not self.pause_queued(entity_id):
                 self.manual_stop_due.remove(key)
                 await self.save_control_state()
             raise ChargerControlDeferred(reason)
@@ -1559,10 +1565,15 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         new_pause = not charge and key not in self.manual_pauses
         if new_pause:
             self.manual_pauses.add(key)
+            # A charger rediscovered after admission needs the same durable
+            # receipt before transmission as a charger listed from the start.
+            self.manual_stop_due.add(key)
             if key not in self.saved_pause_due and not await self.save_control_state():
                 self.manual_pauses.remove(key)
                 self.manual_stop_due.discard(key)
                 raise ChargerControlDeferred("could not save charger ownership, check storage")
+            if self.api_stop or self.fatal_error:
+                raise ChargerControlDeferred("component stopping, pause saved")
         waiting = charger.awaiting_pause_snapshot
         settled = False
         try:

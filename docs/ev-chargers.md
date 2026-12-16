@@ -207,7 +207,7 @@ After an initial assignment, a restart or a change of binding, Predbat requests 
 
 With an idle planner and healthy components, allow up to 15 seconds for the planning callback and up to 30 seconds after calculation for the next eligible Hypervolt control check. Add the time spent calculating and running the components. This is independent of `calculate_plan_every`. A busy planner, failed calculation, stale telemetry or an unresolved conflict can delay control further. A stop request does not confirm that charging has stopped.
 
-If a stop times out, Predbat keeps its record across restarts. After a temporary conflict clears, the same charger can retry a due stop once a fresh plan is available. If a plan becomes invalid, Predbat can still stop a session it was controlling at the end of the last accepted window. It cannot start a new session from that cached plan.
+If a stop times out, Predbat keeps its record across restarts. An unconfirmed stop restored after interruption needs [manual recovery](#hypervolt-recovery-after-interruption). After a temporary conflict clears, the same charger can retry a due stop once a fresh plan is available. If a plan becomes invalid, Predbat can still stop a session it was controlling at the end of the last accepted window. It cannot start a new session from that cached plan.
 
 Keep the EDF dispatch sensor assigned to Car 0. Enable smart charging for Car 1 and set its maximum price, target and ready time as usual. Predbat can then plan Car 1 into eligible discounted windows, including EDF dispatch windows where the tariff applies to the household. Check with EDF that charging the second car during a dispatch receives that price.
 
@@ -225,6 +225,21 @@ The charging switch shows Hypervolt's last reported permission. Its attributes a
 **To resume**, first make sure charging now is safe. In Home Assistant, open **Developer tools → Actions**, choose `switch.turn_on` and target the same `switch.predbat_hypervolt_<id>_charging`, even if it already shows on. This can start charging immediately. Only an acknowledged turn-on through this switch clears the recorded pause. Check that `manual_pause_active` is false and storage is ready.
 
 Resuming in the Hypervolt app, unplugging or waiting does not clear this record. If Hypervolt reports permission outside a slot, Predbat may stop the charger again and the next slot can be missed. Power updates alone cannot confirm permission. Predbat cannot identify every action taken in the Hypervolt app.
+
+### Hypervolt recovery after interruption
+
+Predbat saves a stop request before sending it. If Predbat restarts before it observes the pause, it cannot tell who paused the charger. This includes a lost reply, a stop never sent and some interrupted export holds. Older records without a car index can also lack proof. An observed, saved automatic stop still follows its normal recovery rules.
+
+Check the individual charging switch or status sensor in Home Assistant.
+
+- `automatic_stop_pending` means Predbat is waiting for confirmation. `automatic_stop_confirmed` describes a recorded ordinary stop.
+- `ownership_uncertain` and `automatic_release_blocked` mean automatic resumption is blocked for this charger. A charging opportunity may be missed. An eligible stop can still protect against actual charging outside a planned window.
+- `recovery_required` and `recovery_instructions` explain when you need to act. `recovery_in_progress` covers the manual request and storage update. Check `manual_command_error` for any failure.
+- `manual_stop_pending` records an unfinished user pause. A newer pause cancels an older unsent resume. If a resume was already sent, check actual power while the pause is processed.
+
+**Only when ready to charge**, check the connected car, the tariff and any supplier control. Use **Developer tools → Actions → switch.turn_on** on that charger's own `switch.predbat_hypervolt_<id>_charging`, even when it shows on. **Charging may start immediately.** Wait for acknowledgement and check that `ownership_uncertain` and `manual_pause_active` are false, storage is ready and power is as expected. After a save error check charger permission and restore storage before retrying. A deliberate switch pause can instead establish a known manual pause.
+
+Waiting, restarting, reconnecting, a new plan or a change from the Hypervolt app cannot clear uncertainty. Use one controller. Leave an unavailable charger's record in place. Before returning to an older version, resolve outstanding holds and uncertainty on the current version and check actual permission. An older version may release a protected pause.
 
 ## myenergi Zappi direct integration
 

@@ -228,7 +228,11 @@ Resuming in the Hypervolt app, unplugging or waiting does not clear this record.
 
 ### Hypervolt recovery after interruption
 
-Predbat saves a stop request before sending it. If Predbat restarts before it observes the pause, it cannot tell who paused the charger. This includes a lost reply, a stop never sent and some interrupted export holds. Older records without a car index can also lack proof. An observed, saved automatic stop still follows its normal recovery rules.
+Predbat saves a stop request before sending it. A pending stop needs a positive reply and a fresh observation of the pause before Predbat can confirm its own stop. A confirmed, saved stop can resume under the usual plan and hand-back rules.
+
+If a stop may have reached the charger and the reply is lost, Predbat immediately blocks automatic resumption on that charger. This applies during the same session and after a restart, including stops for export. Seeing a paused charger cannot tell Predbat who paused it. Restarting before confirmation can also leave an uncertain record, even if the request never left Predbat. A definite refusal or disconnection before sending creates no new right to resume.
+
+A user pause saved during shutdown can still require a stop after restart. Predbat waits for a fresh permission report and a safe opportunity to finish it. Check independent power readings while waiting. If storage failed, check the actual charger and resolve the fault before relying on recovery.
 
 Check the individual charging switch or status sensor in Home Assistant.
 
@@ -238,6 +242,8 @@ Check the individual charging switch or status sensor in Home Assistant.
 - `manual_stop_pending` records an unfinished user pause. A newer pause cancels an older unsent resume. If a resume was already sent, check actual power while the pause is processed.
 
 **Only when ready to charge**, check the connected car, the tariff and any supplier control. Use **Developer tools → Actions → switch.turn_on** on that charger's own `switch.predbat_hypervolt_<id>_charging`, even when it shows on. **Charging may start immediately.** Wait for acknowledgement and check that `ownership_uncertain` and `manual_pause_active` are false, storage is ready and power is as expected. After a save error check charger permission and restore storage before retrying. A deliberate switch pause can instead establish a known manual pause.
+
+Before upgrading, check the physical charger, the last command and its acknowledgement. An older version may have saved an ambiguous pause as confirmed. Predbat cannot reconstruct that history from the record. With an explicit car index use read-only mode during the check. For older positional setups account for any automatic hand-back even in read-only mode. Disabling automatic control alone can trigger hand-back. Keep a backup and avoid editing or restoring an old ownership record.
 
 Waiting, restarting, reconnecting, a new plan or a change from the Hypervolt app cannot clear uncertainty. Use one controller. Leave an unavailable charger's record in place. Before returning to an older version, resolve outstanding holds and uncertainty on the current version and check actual permission. An older version may release a protected pause.
 

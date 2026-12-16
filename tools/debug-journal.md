@@ -358,8 +358,8 @@ Grep for the named symbol rather than trusting a line number.
 
 ### Hypervolt (`hypervolt.py`)
 
-- **A fresh permission cannot identify the writer.** Interrupt the save of a pending automatic stop before transmission. Boot once outside the slot with a manual pause, then inside it. Both boots must keep `ownership_uncertain`. For a confirmed control case, observe the pause and allow settlement in the original process before restarting.
-- **A user pause can arrive during an earlier resume.** Compare the wire sequence, `manual_stop_pending` and the saved manual pause after reconstruction. The switch displays permission. Verify charging separately with a power reading.
+- **A fresh permission cannot identify the writer.** Lose a STOP reply, then observe a pause before settlement and after two boots. Check `ownership_uncertain` in all three cases, including export. Compare with a positive reply and observed pause before restart. See `test_hypervolt_lost_reply_round_trip` (PR #6716 follow-up).
+- **A user pause can arrive during a resume or shutdown.** Check every save of `manual_stop_due`, then reconstruct the component and inspect its first eligible command. Verify charging separately with a power reading. A saved pause alone cannot stop the car. (PR #6716 follow-up)
 - **Explicit car assignment after charger removal.** The account list is authoritative. The positional car order and transport state can retain old IDs. Hand-back is owed to the original hardware ID, and a removed charger can only be handed back if it appears on the account again. (PR #6716)
 - **An explicit Hypervolt hand-back can start charging.** The hardware stop record identifies the car at the time Predbat stopped it. For supplier-owned hardware, wait for an uncancelled dispatch and honour the persisted export hold deadline even if the plan sensor is absent after a restart. An unclassified supplier or conflicting car indices keep the release pending. (PR #6716 remediation)
 

@@ -934,7 +934,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.released_by_predbat = set()
         self.held_cars = {}
         self.pending_stops = set()
-        # A restarted process cannot attribute a pause to a write-ahead record.
+        # A permission snapshot cannot identify the sender of an unanswered STOP.
+        self.stops_in_flight = set()
         self.uncertain_stops = set()
         self.uncertain_stop_sent = set()
         self.recovering = set()
@@ -1785,15 +1786,40 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             for key in self.manual_pauses:
                 self.adopt_manual_pause(key)
         if self.uncertain_stops - remembered:
-            self.control_state_dirty = True
-            message = "Hypervolt could not verify who paused charging. Automatic resume blocked. Check the affected charging switch and use switch.turn_on only when safe. Charging may start immediately."
-            self.log("Warn: hypervolt: " + message)
-            if self.get_arg("set_event_notify", False):
-                self.call_notify(message)
+            self.report_uncertain_stop()
         if self.explicit_car_index:
             # Dropping the last restored hold must save an empty ledger, even if nothing
             # else changed since startup. Otherwise a later restart can undo a user pause.
             self.force_state_saved = self.force_hold_state()
+
+    def report_uncertain_stop(self):
+        """Warn once on transition. The control tick persists the marker even on cancellation."""
+        self.control_state_dirty = True
+        message = "Hypervolt could not verify who paused charging. Automatic resume blocked. Check the affected charging switch and use switch.turn_on only when safe. Charging may start immediately."
+        self.log("Warn: hypervolt: " + message)
+        if self.get_arg("set_event_notify", False):
+            self.call_notify(message)
+
+    @writes
+    async def send_owned_stop(self, charger):
+        """A STOP can confer automatic release authority only after a positive reply and observation."""
+        key = charger.charger_id
+        if key in self.stops_in_flight:
+            raise ChargerControlDeferred()
+        self.stops_in_flight.add(key)
+        try:
+            await self.send_command(charger, release_command(False))
+        except (ChargerControlDeferred, HypervoltDisconnectedError, HypervoltRefusedError):
+            # No submission or an explicit refusal. The caller rolls back only a new claim.
+            raise
+        except (Exception, asyncio.CancelledError):
+            # A send error can follow a partial write. Block settlement before yielding
+            # again, even if storage now fails. The provisional record protects a cold boot.
+            self.uncertain_stops.add(key)
+            self.report_uncertain_stop()
+            raise
+        finally:
+            self.stops_in_flight.discard(key)
 
     async def save_control_state(self, *, recovered=None):
         """Serialise service and controller saves. Coalesce a callback inside a storage write."""
@@ -1993,8 +2019,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if charger.release_state == "released":
             # Already stopped - by Predbat before a restart, or by hand - so nothing to send
             return
-        stop = release_command(False)
-        if self.control_retry_pending(charger, stop[1]["release"]):
+        if self.control_retry_pending(charger, release=True):
             raise ChargerControlDeferred()
         self.log("Info: hypervolt: stopping {} for car {}".format(name, car_n))
         # Recorded and stored before it is sent: a stop whose reply is lost may still have been applied
@@ -2012,8 +2037,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 self.forget(charger)
                 raise ChargerControlDeferred()
         try:
-            await self.send_command(charger, stop)
-        except (HypervoltRefusedError, HypervoltDisconnectedError):
+            await self.send_owned_stop(charger)
+        except (ChargerControlDeferred, HypervoltRefusedError, HypervoltDisconnectedError):
             # A refusal is definitive for this call; a timeout or a previous unconfirmed stop is not.
             if new_stop:
                 self.forget(charger)
@@ -2022,6 +2047,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
     def stop_unconfirmed(self, charger):
         """Keep the hardware ledger until a release-state observation confirms the stop."""
         key = charger.charger_id
+        if key in self.stops_in_flight:
+            return True
         if key in self.uncertain_stops:
             return True
         if key not in self.pending_stops:
@@ -2127,18 +2154,23 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             return {"release_state": charger.release_state}
         if charger.release_state == "released":
             return {"release_state": "released"} if prepared else saved
+        hold = self.charger_control_force_holds.get(charger.charger_id)
+        # A re-plug can require a second STOP. Its unanswered request must not
+        # inherit the first confirmation if the process dies or the next save fails.
+        reassert = hold is not None and hold["stopped"] and saved.get("release_state") == "default"
         try:
-            if prepared:
-                hold = self.charger_control_force_holds[charger.charger_id]
+            if prepared or reassert:
+                hold["stopped"] = False
                 hold["saved"] = {"release_state": "default"}
                 if not await self.save_control_state() or not self.charger_control_force_hold_wanted() or charger.release_state != "default":
                     raise ChargerControlDeferred()
                 if self.transport.chargers.get(charger.charger_id) is not charger or charger.charger_id not in self.listed_charger_ids or (self.explicit_car_index and not self.explicit_stop_allowed(charger, hold["car"])):
                     raise ChargerControlDeferred()
             self.log("Info: hypervolt: stopping {} for a hold for an export".format(charger.name or charger.charger_id))
-            await self.send_command(charger, release_command(False))
+            await self.send_owned_stop(charger)
         except (ChargerControlDeferred, HypervoltRefusedError, HypervoltDisconnectedError):
-            if prepared:
+            if prepared or reassert:
+                hold["stopped"] = reassert
                 hold["saved"] = saved
                 self.control_state_dirty = True
             raise
@@ -2146,12 +2178,12 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
 
     def charger_control_force_stopped(self, charger, saved):
         """Is a force-held Hypervolt confirmed stopped: heard from recently and released."""
-        return not is_stale(charger, time.time()) and charger.release_state == "released"
+        return charger.charger_id not in self.stops_in_flight and not is_stale(charger, time.time()) and charger.release_state == "released"
 
     @writes
     async def charger_control_force_resume(self, charger, saved):
         """Take one step towards handing back a force-held Hypervolt: let it charge again, only if the hold stopped it."""
-        if charger.charger_id in self.uncertain_stops:
+        if charger.charger_id in self.uncertain_stops or charger.charger_id in self.stops_in_flight:
             raise ChargerControlDeferred("manual recovery required")
         if saved.get("release_state") != "default":
             return

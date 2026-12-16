@@ -1498,6 +1498,7 @@ def test_switch_charging():
     """The charge switch sends release false to charge and release true to stop."""
     component = _started_component()
     run_async(component.switch_event(SWITCH, "turn_on"))
+    run_async(component.process_events())
     run_async(component.switch_event(SWITCH, "turn_off"))
     run_async(component.switch_event(SWITCH, "toggle"))
     run_async(component.run(60, False))
@@ -4439,6 +4440,100 @@ def test_discovery_round_trip():
     print("  ✓ Discovery report round-trips through the Coordinator and Redactor")
 
 
+def test_hypervolt_late_pause_supersedes_queued_allow():
+    """Run P1 on the component clock. Observe requests, apply replies and boot again from the saved file."""
+    import tempfile
+    from storage import StorageLocalFiles
+
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    for stage in ("current", "allow", "after", "rapid", "disable", "read_only"):
+        with tempfile.TemporaryDirectory() as directory:
+            store = StorageLocalFiles(directory, print)
+            assert run_async(store.save(*key, {"manual_pauses": [V3_ID], "released": [], "control_enabled": True}))
+            charger = _charger(pilot_status="C", release_state="released")
+            component = _scheduled_hypervolt(charger, store)
+            wire = []
+            request = component.transport.request
+            start = CONTROL_NOW + datetime.timedelta(minutes=4, seconds=40)
+            elapsed = 0
+
+            async def advance(seconds):
+                """Pause during a delayed reply or just after the run returns."""
+                nonlocal elapsed
+                elapsed += seconds
+                if elapsed == 20:
+                    _publish_fresh_hypervolt_plan(component)
+                if elapsed == 35 and stage not in ("allow", "after"):
+                    await component.number_event(NUMBER, 10)
+                if elapsed == 40:
+                    await component.switch_event(SWITCH, "turn_on")
+                if elapsed == (75 if stage == "after" else 61):
+                    if stage == "read_only":
+                        component.base.args["set_read_only"] = True
+                    await component.switch_event("switch.predbat_hypervolt_control" if stage == "disable" else SWITCH, "turn_off")
+                    if stage == "rapid":
+                        await component.switch_event(SWITCH, "turn_on")
+                        await component.switch_event(SWITCH, "turn_off")
+                if elapsed >= (100 if stage == "after" else 67):
+                    component.api_stop = True
+
+            async def reply(identity, method, params):
+                """Model the socket separately from the durable ledger."""
+                wire.append((elapsed, identity, method, params))
+                if "max_current" in params or (stage == "allow" and params.get("release") is False):
+                    await asyncio.sleep(1)
+                    await asyncio.sleep(1)
+                if "release" in params:
+                    apply_snapshot(charger, {"release_state": "released" if params["release"] else "default"})
+                return await request(identity, method, params)
+
+            with patch("asyncio.sleep", side_effect=advance), patch.object(HypervoltAPI, "now_utc_exact", new_callable=PropertyMock, side_effect=lambda: start + datetime.timedelta(seconds=elapsed)):
+                with patch.object(component.transport, "request", side_effect=reply):
+                    run_async(component.start())
+            allow = (60, V3_ID, "sync.apply", {"release": False})
+            stop = (62, V3_ID, "sync.apply", {"release": True})
+            current = (60, V3_ID, "sync.apply", {"max_current": 10000})
+            expected = [allow] if stage in ("allow", "after") else [current]
+            if stage in ("current", "allow"):
+                expected.append(stop)
+            if stage == "rapid" and not component.queued_events:
+                expected.append(stop)
+            assert wire == expected, (stage, wire)
+            assert run_async(store.load(*key))["manual_pauses"] == [V3_ID], stage
+            fresh = _charger(release_state=charger.release_state, pilot_status="C")
+            boot = _control_component({1: PLAN_INSIDE}, [fresh], storage=StorageLocalFiles(directory, print), hypervolt_car_index=1)
+            _tick_at(boot, CONTROL_NOW)
+            _publish_fresh_hypervolt_plan(boot)
+            _tick_at(boot, boot.base.plan_last_updated)
+            assert boot.manual_pauses == {V3_ID}
+            assert _requests(boot) == ([stop[1:]] if stage == "after" else []), (stage, _requests(boot))
+
+
+def test_hypervolt_manual_order_and_interruption():
+    """Only later pauses for this switch supersede ALLOW. A cancelled write leaves no batch cursor."""
+    storage = _Storage()
+    units = [_charger(pilot_status="C", release_state="default"), _charger(OTHER_ID, pilot_status="C", release_state="default")]
+    component = _control_component({}, units, storage=storage)
+    peer = SWITCH.replace(V3_ID, OTHER_ID)
+    for entity, action in [(SWITCH, "turn_on"), (SWITCH, "turn_off"), (peer, "turn_off"), (SWITCH, "turn_on")]:
+        run_async(component.switch_event(entity, action))
+    run_async(component.process_events())
+    assert _requests(component) == [(V3_ID, "sync.apply", {"release": True}), (OTHER_ID, "sync.apply", {"release": True}), (V3_ID, "sync.apply", {"release": False})]
+    assert component.manual_pauses == {OTHER_ID}
+    run_async(component.switch_event(SWITCH, "turn_off"))
+    with patch.object(component.transport, "request", side_effect=asyncio.CancelledError):
+        try:
+            run_async(component.process_events())
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("STOP did not reach the transport")
+    assert not component.pause_saves and not component.queued_events and component.state_writer is None
+    _manual_hypervolt_switch(component, "turn_on")
+    assert component.manual_pauses == {OTHER_ID} and not component.manual_stop_due
+    assert _requests(component)[-1] == (V3_ID, "sync.apply", {"release": False})
+
+
 def test_hypervolt(my_predbat=None):
     """Run every Hypervolt test."""
     print("=" * 70)
@@ -4504,6 +4599,8 @@ def test_hypervolt(my_predbat=None):
     test_final_closes_transport()
     test_controls_queue_rather_than_call()
     test_switch_charging()
+    test_hypervolt_late_pause_supersedes_queued_allow()
+    test_hypervolt_manual_order_and_interruption()
     test_number_current_clamps_and_ignores_junk()
     test_select_charge_mode_by_api_version()
     test_control_refused_logged_with_reason()

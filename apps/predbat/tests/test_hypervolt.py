@@ -5051,6 +5051,125 @@ def test_hypervolt_lost_reply_round_trip():
                 assert run_async(store.load(*key))["uncertain_stops"] == [V3_ID]
 
 
+def _check_hypervolt_repeat_stop(outcome, pending=False):
+    """Reassert a STOP on the cached window while the new plan is unavailable."""
+    import shutil
+    import tempfile
+    from storage import StorageLocalFiles
+
+    key = (HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE)
+    stop = (V3_ID, "sync.apply", {"release": True})
+    end = CONTROL_TZ.localize(datetime.datetime(2026, 10, 6, 1, 0))
+    with tempfile.TemporaryDirectory() as directory:
+        live = os.path.join(directory, "live")
+        snapshot = os.path.join(directory, "at_send")
+        os.mkdir(live)
+        store = StorageLocalFiles(live, print)
+        device = _charger(release_state="default", charging=True, pilot_status="C")
+        component = _control_component({1: PLAN_INSIDE}, [device], storage=store, hypervolt_car_index=1)
+        _tick_at(component, CONTROL_NOW)
+        _publish_fresh_hypervolt_plan(component)
+        _tick_at(component, component.base.plan_last_updated)
+        component.base.plan_valid = False
+        component.base.prediction_started = False
+        _tick_at(component, end)
+        assert _requests(component) == [stop]
+        if not pending:
+            apply_snapshot(device, {"release_state": "released"})
+            device.charging, device.pilot_status = False, "B"
+            component.base.plan_valid = True
+            _tick_at(component, end + datetime.timedelta(minutes=1))
+            component.base.plan_valid = False
+            _tick_at(component, end + datetime.timedelta(minutes=2))
+            # The app permits charging again before ordinary settlement sees the change.
+            apply_snapshot(device, {"release_state": "default"})
+            device.charging, device.pilot_status = True, "C"
+        before = run_async(store.load(*key))
+        assert before["released"] == [V3_ID] and before["held_cars"] == {V3_ID: 1}
+        assert bool(before.get("pending_stops")) == pending
+        save, request = store.save, component.transport.request
+
+        async def persist(module, name, data):
+            """Fail either the write before transmission or only the later timeout record."""
+            if outcome == "save" or (outcome == "lost" and data.get("uncertain_stops")):
+                return False
+            saved = await save(module, name, data)
+            if outcome == "deferred" and data.get("pending_stops"):
+                await component.number_event(NUMBER, 10)
+            return saved
+
+        async def transmit(*args):
+            """Keep only the ledger available to a new process at transmission."""
+            shutil.copytree(live, snapshot)
+            return await request(*args)
+
+        if outcome == "refused":
+            component.transport.errors["request"] = HypervoltRefusedError("refused")
+        elif outcome == "lost":
+            component.transport.errors["request"] = HypervoltTimeoutError("lost reply")
+        elif outcome == "deferred" and pending:
+            run_async(component.number_event(NUMBER, 10))
+        with patch.object(store, "save", side_effect=persist), patch.object(component.transport, "request", side_effect=transmit):
+            with patch.object(HypervoltAPI, "now_utc_exact", new_callable=PropertyMock, return_value=end + datetime.timedelta(minutes=3)):
+                run_async(component.evaluate_control(180))
+        assert _requests(component) == [stop] * (1 if outcome in ("save", "deferred") else 2), (outcome, _requests(component))
+        assert component.released_by_predbat == {V3_ID} and component.held_cars == {V3_ID: 1}
+        if outcome in ("save", "deferred", "refused"):
+            assert component.pending_stops == ({V3_ID} if pending else set()), (outcome, pending)
+            assert run_async(store.load(*key)) == before
+            return
+
+        at_send = run_async(StorageLocalFiles(snapshot, print).load(*key))
+        assert at_send.get("pending_stops") == [V3_ID], at_send
+        if outcome == "confirmed":
+            apply_snapshot(device, {"release_state": "released"})
+            device.charging, device.pilot_status = False, "B"
+            component.base.plan_valid = True
+            _tick_at(component, end + datetime.timedelta(minutes=4))
+            assert not run_async(store.load(*key)).get("pending_stops")
+        elif outcome == "lost":
+            assert component.uncertain_stops == {V3_ID} and component.control_state_dirty
+            assert run_async(store.load(*key)) == at_send
+        restored = StorageLocalFiles(snapshot if outcome == "interrupted" else live, print)
+        boot = _control_component({1: PLAN_OUTSIDE}, [_charger(release_state="released", pilot_status="B")], storage=restored, hypervolt_car_index=1)
+        _tick_at(boot, CONTROL_NOW)
+        _publish_fresh_hypervolt_plan(boot)
+        _tick_at(boot, boot.base.plan_last_updated)
+        boot.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "on", {"planned": PLAN_INSIDE})
+        _tick_at(boot, CONTROL_NOW + datetime.timedelta(minutes=8))
+        assert _requests(boot) == ([(V3_ID, "sync.apply", {"release": False})] if outcome == "confirmed" else []), _requests(boot)
+        assert (V3_ID in boot.uncertain_stops) == (outcome != "confirmed")
+
+
+def test_hypervolt_repeat_stop_ownership():
+    """Each new STOP needs durable evidence. A failed retry must preserve earlier evidence."""
+    for outcome in ("interrupted", "lost", "confirmed", "save", "deferred", "refused"):
+        _check_hypervolt_repeat_stop(outcome)
+    for outcome in ("deferred", "refused"):
+        _check_hypervolt_repeat_stop(outcome, pending=True)
+
+
+def test_hypervolt_refused_first_export_stop():
+    """A refused first STOP leaves only a prepared hold, with nothing to release or recover."""
+    import tempfile
+    from storage import StorageLocalFiles
+
+    with tempfile.TemporaryDirectory() as directory:
+        store = StorageLocalFiles(directory, print)
+        component = _restart_hold_component(store, "default")
+        _tick_at(component, CONTROL_NOW)
+        component.transport.errors["request"] = HypervoltRefusedError("refused")
+        _tick_at(component, CONTROL_NOW)
+        assert _requests(component) == [(V3_ID, "sync.apply", {"release": True})]
+        doc = run_async(store.load(HYPERVOLT_STORAGE_MODULE, HYPERVOLT_CONTROL_STATE))
+        for hold in (component.charger_control_force_holds[V3_ID], doc["force_holds"][V3_ID]):
+            assert hold["saved"] == {"prepared": True} and hold["stopped"] is False, hold
+        boot = _restart_hold_component(StorageLocalFiles(directory, print), "default", switch=False)
+        assert not boot.uncertain_stops
+        _tick_at(boot, CONTROL_NOW)
+        assert not boot.uncertain_stops and not _requests(boot)
+
+
 def test_hypervolt_export_stop_evidence():
     """A lost export STOP reply cannot earn release authority on either side of the next observation."""
     import tempfile
@@ -5164,6 +5283,8 @@ def test_hypervolt(my_predbat=None):
     test_hypervolt_shutdown_during_rediscovered_pause()
     test_hypervolt_current_session_stop_evidence()
     test_hypervolt_lost_reply_round_trip()
+    test_hypervolt_repeat_stop_ownership()
+    test_hypervolt_refused_first_export_stop()
     test_hypervolt_export_stop_evidence()
     test_hypervolt_recovery_supplier_races()
     test_hypervolt_export_stop_reassertion()

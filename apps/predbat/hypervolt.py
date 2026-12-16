@@ -2024,24 +2024,29 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.log("Info: hypervolt: stopping {} for car {}".format(name, car_n))
         # Recorded and stored before it is sent: a stop whose reply is lost may still have been applied
         new_stop = key not in self.released_by_predbat
+        # Stop-only control can see an app resume before settlement. The old
+        # confirmation does not cover another STOP after that resume.
+        new_pending = key not in self.pending_stops
         if new_stop:
             self.released_by_predbat.add(key)
             self.held_cars[key] = car_n
-            self.pending_stops.add(key)
-            saved = await self.save_control_state()
-            changed = self.explicit_car_index and (not self.charger_control_active or not self.charger_control_enabled or not self.explicit_stop_allowed(charger, car_n))
-            if not self.explicit_car_index:
-                changed = self.manual_charge_block() or self.manual_car(charger) != car_n or charger.release_state == "released" or self.charger_control_guest or self.charger_control_octopus_drives_charger(car_n) is True
-            if self.api_stop or self.fatal_error or self.queued_events or not saved or changed:
-                # No command was sent. A pause observed during the storage await belongs to the user.
-                self.forget(charger)
-                raise ChargerControlDeferred()
         try:
+            if new_stop or new_pending:
+                self.pending_stops.add(key)
+                saved = await self.save_control_state()
+                changed = self.explicit_car_index and (not self.charger_control_active or not self.charger_control_enabled or not self.explicit_stop_allowed(charger, car_n))
+                if not self.explicit_car_index:
+                    changed = self.manual_charge_block() or self.manual_car(charger) != car_n or charger.release_state == "released" or self.charger_control_guest or self.charger_control_octopus_drives_charger(car_n) is True
+                if self.api_stop or self.fatal_error or self.queued_events or not saved or changed:
+                    raise ChargerControlDeferred()
             await self.send_owned_stop(charger)
         except (ChargerControlDeferred, HypervoltRefusedError, HypervoltDisconnectedError):
-            # A refusal is definitive for this call; a timeout or a previous unconfirmed stop is not.
+            # Undo only this attempt. An earlier pending STOP may still land.
             if new_stop:
                 self.forget(charger)
+            elif new_pending:
+                self.pending_stops.discard(key)
+                self.control_state_dirty = True
             raise
 
     def stop_unconfirmed(self, charger):

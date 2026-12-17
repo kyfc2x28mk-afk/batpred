@@ -1652,6 +1652,77 @@ def test_control_switch_is_not_published_without_the_feature():
     print("  ✓ No control switch appears when the feature is off")
 
 
+def test_explicit_zappis_follow_non_sequential_cars():
+    """The charger serial decides telemetry, control and guest indices."""
+    component = _controlling_component(
+        {1: [NIGHT_WINDOW], 3: []},
+        myenergi_car_index={"87654321": 1, "12345678": 3},
+    )
+    first = _zappi(12345678)
+    second = _zappi(87654321)
+    component.devices = {device.device_id: device for device in (first, second)}
+    run_async(component.mapped_zappi_tick(IN_WINDOW))
+    assert component.charger_control_plan_indices() == [1, 3]
+    assert component.base.args["num_cars"] == 4
+    assert component.base.args["car_charging_now"] == [
+        None,
+        f"sensor.{component.entity_prefix(second)}_power",
+        None,
+        f"sensor.{component.entity_prefix(first)}_power",
+    ]
+    component.transport.set_mode.assert_not_awaited()
+
+    now = IN_WINDOW + datetime.timedelta(minutes=1)
+    component.base.plan_valid = True
+    component.base.plan_last_updated = now
+    run_async(component.mapped_zappi_tick(now))
+    assert [(call.args[0].serial, call.args[1]) for call in component.transport.set_mode.await_args_list] == [
+        ("87654321", "Fast"),
+        ("12345678", "Stopped"),
+    ]
+
+    component.polled_device_ids = {second.device_id}
+    component.transport.set_mode.reset_mock()
+    run_async(component.mapped_zappi_tick(now))
+    assert component.charger_control_plan_indices() == [1]
+    component.transport.set_mode.assert_not_awaited()
+
+
+def test_explicit_zappi_pairs_a_supplier_car_only_when_configured():
+    """The higher serial can report Car 0's charging while Octopus retains start/stop control."""
+    for supplier_pairing, known_driver in ((False, True), (True, None), (True, True)):
+        target = {"car_index": 0, "supplier_controlled": True} if supplier_pairing else 0
+        component = _controlling_component(
+            {0: [NIGHT_WINDOW], 2: [NIGHT_WINDOW]},
+            myenergi_car_index={"87654321": target, "12345678": 2},
+        )
+        first = _zappi(12345678)
+        connected_to_supplier_car = _zappi(87654321)
+        component.devices = {device.device_id: device for device in (first, connected_to_supplier_car)}
+        slot = "binary_sensor.predbat_octopus_supplier_dispatch"
+        component.base.args["octopus_intelligent_slot"] = [slot]
+        component.base.set_state_wrapper(slot, "on", {"is_charger": known_driver})
+        run_async(component.mapped_zappi_tick(IN_WINDOW))
+        component.transport.set_mode.assert_not_awaited()
+        assert component.charger_control_plan_indices() == ([0, 2] if supplier_pairing and known_driver else [])
+        assert component.base.args["octopus_intelligent_slot"] == [slot]
+        if not supplier_pairing or not known_driver:
+            expected = "known supplier dispatch driver" if supplier_pairing else "supplier or charger schedule"
+            assert expected in component.car_mapping.error
+            continue
+
+        assert component.base.args["car_charging_now"] == [
+            f"sensor.{component.entity_prefix(connected_to_supplier_car)}_power",
+            None,
+            f"sensor.{component.entity_prefix(first)}_power",
+        ]
+        now = IN_WINDOW + datetime.timedelta(minutes=1)
+        component.base.plan_valid = True
+        component.base.plan_last_updated = now
+        run_async(component.mapped_zappi_tick(now))
+        component.transport.set_mode.assert_awaited_once_with(first, "Fast")
+
+
 def test_run_enables_control_and_drives_the_zappi():
     """The run loop turns control on once, restores the switch, and drives the plan."""
     component = _control_component(plans={0: [NIGHT_WINDOW]}, zappi_control=True)
@@ -1667,6 +1738,33 @@ def test_run_enables_control_and_drives_the_zappi():
     # A real poll drove the Zappi from the plan without waiting for a second cycle
     assert component.transport.set_mode.await_count == 1, component.transport.set_mode.await_args_list
     print("  ✓ The run loop enables control and drives the Zappi from the plan")
+
+
+def test_explicit_monitor_only_zappi_still_wires_telemetry():
+    """Turning off writes leaves explicit discovery and sensor configuration enabled."""
+    component = _control_component(plans={2: [NIGHT_WINDOW]}, myenergi_car_index=2, enable_controls=False, zappi_control=True)
+    zappi = _zappi(12345678)
+    component.transport.fetch_devices = AsyncMock(return_value=[zappi])
+    component.transport.set_mode = AsyncMock(return_value=True)
+
+    assert run_async(component.run(0, True))
+    assert component.charger_control_plan_indices() == [2]
+    assert component.base.args["car_charging_now"] == [None, None, f"sensor.{component.entity_prefix(zappi)}_power"]
+    component.transport.set_mode.assert_not_awaited()
+
+
+def test_explicit_zappi_keeps_a_manual_stop():
+    """A manual Stopped mode is neither claimed nor replaced with Fast in an active window."""
+    component = _controlling_component({1: [NIGHT_WINDOW]}, myenergi_car_index=1)
+    zappi = component.devices["Z12345678"]
+    zappi.mode = "Stopped"
+    run_async(component.mapped_zappi_tick(IN_WINDOW))
+    now = IN_WINDOW + datetime.timedelta(minutes=1)
+    component.base.plan_valid = True
+    component.base.plan_last_updated = now
+    run_async(component.mapped_zappi_tick(now))
+    component.transport.set_mode.assert_not_awaited()
+    assert component.charger_control_state == {}
 
 
 def test_run_does_not_control_when_the_feature_is_off():
@@ -3375,6 +3473,10 @@ def test_myenergi(my_predbat=None):
     test_control_switch_publishes_its_restored_state_on_the_first_cycle()
     test_control_switch_is_not_published_without_the_feature()
     test_run_enables_control_and_drives_the_zappi()
+    test_explicit_zappis_follow_non_sequential_cars()
+    test_explicit_zappi_pairs_a_supplier_car_only_when_configured()
+    test_explicit_monitor_only_zappi_still_wires_telemetry()
+    test_explicit_zappi_keeps_a_manual_stop()
     test_run_does_not_control_when_the_feature_is_off()
     test_control_switch_state_survives_a_restart()
     test_control_failure_does_not_break_the_poll()

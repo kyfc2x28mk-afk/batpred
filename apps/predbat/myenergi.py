@@ -37,7 +37,8 @@ from coordinator import charger_with_stub_car
 from mock_base import MockBase
 from oauth_mixin import OAuthMixin
 from predbat_metrics import record_api_call
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, ChargerControlDeferred, ChargerControlUnsent, parse_control_setting
+from charger_mapping import ChargerCarMapping, mapped_charger_control_tick
 
 MYENERGI_DIRECTOR_URL = "https://director.myenergi.net"
 MYENERGI_CLOUD_URL = "https://api.s18.myenergi.net"
@@ -144,6 +145,10 @@ class MyEnergiAuthError(MyEnergiError):
 
 class MyEnergiApiError(MyEnergiError):
     """Raised when a myenergi request fails for a non-authentication reason."""
+
+
+class MyEnergiRefusedError(MyEnergiApiError):
+    """The device explicitly rejected the command."""
 
 
 @dataclass
@@ -521,7 +526,7 @@ class MyEnergiDirectTransport(MyEnergiTransport):
         payload = await self._request("/cgi-jstatus-*")
         devices = []
         if not isinstance(payload, list):
-            return devices
+            raise MyEnergiApiError("unexpected device list response from /cgi-jstatus-*")
         for group in payload:
             if not isinstance(group, dict):
                 continue
@@ -554,7 +559,7 @@ class MyEnergiDirectTransport(MyEnergiTransport):
         except (TypeError, ValueError):
             return
         if code != 0:
-            raise MyEnergiApiError("myenergi refused {} with status {}".format(path, code))
+            raise MyEnergiRefusedError("myenergi refused {} with status {}".format(path, code))
 
     async def set_mode(self, device, mode):
         """Set a Zappi's supply mode, e.g. Fast to charge now or Stopped to hold off."""
@@ -786,12 +791,15 @@ ZAPPI_LIVENESS_SAVE_SECONDS = 30 * 60
 class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
     """myenergi component providing Zappi and Eddi monitoring and boost control."""
 
-    def initialize(self, auth_method=None, hub_serial=None, api_key=None, key=None, token_expires_at=None, token_hash=None, automatic=True, enable_controls=True, poll_seconds=60, zappi_control=False, automatic_zappi=True, automatic_eddi=True):
+    def initialize(
+        self, auth_method=None, hub_serial=None, api_key=None, key=None, token_expires_at=None, token_hash=None, automatic=True, enable_controls=True, poll_seconds=60, zappi_control=False, automatic_zappi=True, automatic_eddi=True, myenergi_car_index=None
+    ):
         """Select a transport from the configured credentials and set up component state."""
         configured_auth_method = (auth_method or "direct").lower()
         self.hub_serial = hub_serial
         self.api_key = api_key
         self.automatic = automatic
+        self.car_mapping = ChargerCarMapping(self, "myenergi_car_index", myenergi_car_index)
         # Both halves are kept apart from automatic so either device kind can be left out
         # on its own: an Eddi owner who charges their car with something else sets
         # automatic_zappi false, and a Zappi owner whose hot water diverter is handled
@@ -966,18 +974,18 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         if eddi:
             eddi_entity = "sensor.{}_session_energy".format(self.entity_prefix(eddi))
 
-        if zappi_energy_entities:
+        if zappi_energy_entities and not self.car_mapping.enabled:
             self.log("Info: myenergi: setting car_charging_energy to {}".format(zappi_energy_entities))
-            self.set_arg_auto("car_charging_energy", zappi_energy_entities)
+            self.charger_control_set_positional_arg("car_charging_energy", zappi_energy_entities)
             self.log("Info: myenergi: setting car_charging_planned to {}".format(zappi_plug_entities))
-            self.set_arg_auto("car_charging_planned", zappi_plug_entities)
+            self.charger_control_set_positional_arg("car_charging_planned", zappi_plug_entities)
             # The cable alone, for the manual car SoC's reset on unplug - unavailable when the plug state is not known
             self.log("Info: myenergi: setting car_charging_plugged to {}".format(zappi_plugged_entities))
-            self.set_arg_auto("car_charging_plugged", zappi_plugged_entities)
+            self.charger_control_set_positional_arg("car_charging_plugged", zappi_plugged_entities)
             self.log("Info: myenergi: setting car_charging_power to {}".format(zappi_power_entities))
-            self.set_arg_auto("car_charging_power", zappi_power_entities)
+            self.charger_control_set_positional_arg("car_charging_power", zappi_power_entities)
             self.log("Info: myenergi: setting car_charging_now to {}".format(zappi_power_entities))
-            self.set_arg_auto("car_charging_now", zappi_power_entities, overwrite=False)
+            self.charger_control_set_positional_arg("car_charging_now", zappi_power_entities, overwrite=False)
         if eddi_entity:
             self.log("Info: myenergi: setting iboost_energy_today to {}".format(eddi_entity))
             self.set_arg_auto("iboost_energy_today", eddi_entity)
@@ -1120,6 +1128,31 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         """The Zappis to drive, in car order - see controlled_zappis()."""
         return [(device.device_id, device) for device in self.controlled_zappis()]
 
+    def explicit_car_sensors(self, key, device):
+        """The Zappi's planning inputs, using the same entities as positional wiring."""
+        prefix = self.entity_prefix(device)
+        return {
+            "car_charging_energy": f"sensor.{prefix}_session_energy",
+            "car_charging_planned": f"sensor.{prefix}_plug_status",
+            "car_charging_plugged": f"binary_sensor.{prefix}_plugged",
+            "car_charging_power": f"sensor.{prefix}_power",
+            "car_charging_now": f"sensor.{prefix}_power",
+        }
+
+    def charger_inventory(self):
+        """Resolve live control handles and the account inventory for assignment checks."""
+        if isinstance(self.transport, MyEnergiCloudTransport):
+            # A failed status read does not remove that serial from the account inventory.
+            listed_ids = {str(normalise_cloud_device({}, meta).serial) for meta in self.transport.device_meta.values() if CLOUD_MODEL_TO_KIND.get(str(meta.get("model", "")).lower()) == DEVICE_KIND_ZAPPI}
+        else:
+            listed_ids = {str(device.serial) for device in self.devices.values() if device.kind == DEVICE_KIND_ZAPPI and (self.polled_device_ids is None or device.device_id in self.polled_device_ids)}
+        devices = [(str(device.serial), device.device_id, device) for device in self.controlled_zappis() if device.online and self.charger_control_connected(device)]
+        return devices, listed_ids
+
+    async def mapped_zappi_tick(self, now):
+        """Use Zappi serials for selection and the existing per-device storage keys for ownership."""
+        await mapped_charger_control_tick(self, now, "myenergi_automatic and myenergi_automatic_zappi", self.automatic and self.automatic_zappi, *self.charger_inventory(), self.explicit_car_sensors, allow_writes=self.enable_controls)
+
     def plugged_state(self, device):
         """
         binary_sensor.<prefix>_plugged for a Zappi: on with a car plugged in, whether or not it is charging, off with none,
@@ -1149,6 +1182,22 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         """Has the Zappi been put in a different mode, e.g. from the myenergi app."""
         return device.mode != (ZAPPI_MODE_CHARGING if charge else ZAPPI_MODE_STOPPED)
 
+    def charger_control_start_allowed(self, key, device):
+        """Only override Stopped when Predbat saved a different mode before its own stop."""
+        return device.mode != ZAPPI_MODE_STOPPED or (self.charger_control_state.get(key) is False and self.control_saved_modes.get(key) not in (None, ZAPPI_MODE_STOPPED))
+
+    def charger_control_export_readable(self, device):
+        """Only trust a known supply mode from a live Zappi with a car attached."""
+        return self.charger_control_connected(device) and device.online and self.plugged_state(device) == "on" and device.mode in ZAPPI_MODE_TO_CLOUD
+
+    def charger_control_stop_observed(self, device):
+        """An explicit pause reported by the charger can settle a lost reply."""
+        return device.mode == ZAPPI_MODE_STOPPED
+
+    def charger_control_stop_needed(self, device):
+        """Leave a manually stopped Zappi outside Predbat ownership."""
+        return not self.car_mapping.enabled or device.mode != ZAPPI_MODE_STOPPED
+
     @writes
     async def charger_control_send(self, device, charge, car_n):
         """Fast inside a planned window, Stopped outside one.
@@ -1160,9 +1209,16 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         # Remember where the charger was before Predbat first moved it, so release can put it back
         if device.device_id not in self.control_saved_modes:
             self.control_saved_modes[device.device_id] = device.mode
-            await self.save_control_modes()
+            saved = await self.save_control_modes()
+            if self.car_mapping.enabled and (
+                saved is False or not self.car_mapping.current(car_n, device.device_id, device) or self.charger_control_guest or not self.charger_control_enabled or device.mode == ZAPPI_MODE_STOPPED or (charge and not self.car_mapping.fresh())
+            ):
+                self.control_saved_modes.pop(device.device_id, None)
+                await self.save_control_modes()
+                raise ChargerControlUnsent()
         self.log("Info: myenergi: setting {} to {} for car {}".format(device.name, wanted, car_n))
-        await self.transport.set_mode(device, wanted)
+        if await self.transport.set_mode(device, wanted) is False and self.car_mapping.enabled:
+            raise ChargerControlUnsent()
 
     async def save_control_modes(self):
         """Persist each held Zappi's own mode, so a restart still knows where to put it back.
@@ -1179,6 +1235,7 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
                 raise OSError("storage refused the save")
         except Exception as exc:
             self.log("Warn: myenergi: could not save the Zappi modes to restore on release, a restart may lose them: {}".format(exc))
+            return False
 
     async def load_zappi_liveness(self, now):
         """Read back when each Zappi was last online, so a restart mid-dropout does not cost a live Zappi its car.
@@ -1260,6 +1317,11 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         """
         # Read, not popped: if the command fails the release is retried next cycle, and must
         # still know where to put the Zappi back
+        if self.car_mapping.enabled and charge and device.mode == ZAPPI_MODE_STOPPED:
+            # Predbat last set Fast. Stopped came from the user, even if control is now disabled.
+            self.control_saved_modes.pop(device.device_id, None)
+            await self.save_control_modes()
+            return
         mode = self.control_saved_modes.get(device.device_id)
         if mode not in ZAPPI_MODE_TO_CLOUD:
             mode = ZAPPI_MODE_RELEASE
@@ -1276,6 +1338,11 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         Fast would start a grid charge outside Octopus's dispatches; Eco+ in its place only
         diverts surplus solar.
         """
+        if self.car_mapping.enabled and charge and device.mode == ZAPPI_MODE_STOPPED:
+            # Predbat last set Fast. Stopped came from the user, even if control is now disabled.
+            self.control_saved_modes.pop(device.device_id, None)
+            await self.save_control_modes()
+            return
         mode = self.control_saved_modes.get(device.device_id)
         if mode not in ZAPPI_MODE_TO_CLOUD or mode == ZAPPI_MODE_CHARGING:
             mode = ZAPPI_MODE_RELEASE
@@ -1292,7 +1359,7 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         command that was refused cannot outlive the release and block a fresh snapshot later.
         """
         await super().charger_control_release()
-        if self.control_saved_modes:
+        if self.control_saved_modes and not self.car_mapping.enabled:
             self.control_saved_modes = {}
             await self.save_control_modes()
 
@@ -1327,10 +1394,13 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         if not self.charger_control_connected(device):
             raise ChargerControlDeferred()
         if not isinstance(saved, dict) or "mode" not in saved:
+            self.charger_control_prepare_force_pause(device.device_id, True)
             return {"mode": device.mode}
         if device.mode != ZAPPI_MODE_STOPPED:
             self.log("Info: myenergi: setting {} to {} for a hold for an export".format(device.name, ZAPPI_MODE_STOPPED))
-            await self.transport.set_mode(device, ZAPPI_MODE_STOPPED)
+            async with self.charger_control_force_attempt(device.device_id, device, (MyEnergiAuthError, MyEnergiRefusedError)):
+                if await self.transport.set_mode(device, ZAPPI_MODE_STOPPED) is not False:
+                    self.charger_control_prepare_force_pause(device.device_id, False)
         return saved
 
     def charger_control_force_stopped(self, device, saved):
@@ -1394,7 +1464,7 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
             except MyEnergiError as exc:
                 self.log("Warn: myenergi: poll failed: {}".format(exc))
                 return False
-            if devices:
+            if devices or self.car_mapping.enabled:
                 now = time.time()
                 if not self.zappi_liveness_loaded:
                     # Before the first liveness update, so a Zappi offline at start-up is judged on when it was last online
@@ -1402,8 +1472,9 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
                 self.devices = self.update_device_liveness(devices, now)
                 await self.save_zappi_liveness(now)
                 self.log_zappi_liveness()
-                self.forget_renumbered_cars()
-                if first:
+                if not self.car_mapping.enabled:
+                    self.forget_renumbered_cars()
+                if first or not self.charger_control_loaded:
                     # Before the first publish: the switch has to carry its restored state
                     # from the start, or a restart with control switched off would show it
                     # on for a cycle and then flip, looking like Predbat taking control back
@@ -1425,9 +1496,12 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
                 # Whether or not control is on: with myenergi_zappi_control since turned off, a Zappi an
                 # earlier session stopped is still released (#5788). Not with myenergi_enable_controls off,
                 # which means Predbat must not write to the Zappi at all
-                if self.enable_controls:
+                if self.enable_controls or self.car_mapping.enabled:
                     try:
-                        await self.charger_control_tick(self.now_utc_exact)
+                        if self.car_mapping.enabled:
+                            await self.mapped_zappi_tick(self.now_utc_exact)
+                        else:
+                            await self.charger_control_tick(self.now_utc_exact)
                     except MyEnergiError as exc:
                         # myenergi can refuse a mode for reasons Predbat cannot see - nothing
                         # plugged in, a fault on the charger. Monitoring still succeeded, so
@@ -1507,6 +1581,8 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         surfaces as the run loop's "control failed" warning instead of being logged as
         a success that the next poll silently contradicts.
         """
+        if self.car_mapping.blocked():
+            return False
         if not self.enable_controls:
             return False
         if entity_id.endswith("_myenergi_zappi_control"):

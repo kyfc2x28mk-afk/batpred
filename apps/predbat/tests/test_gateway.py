@@ -7453,7 +7453,7 @@ class TestEvControl:
 
     def _make_gateway(self, evc_control=True, evc_automatic=True, configured_chargers=None, ev_max_current=None):
         from gateway import GatewayMQTT
-        from unittest.mock import MagicMock
+        from unittest.mock import AsyncMock, MagicMock
 
         gw = GatewayMQTT.__new__(GatewayMQTT)
         gw.log = MagicMock()
@@ -7464,6 +7464,7 @@ class TestEvControl:
         gw._ev_control_cp_id = (configured_chargers or ["CP10000001"])[0]
         gw._ev_max_current = ev_max_current if ev_max_current is not None else {"CP10000001": 32}
         gw._ev_windows = []
+        gw._ev_started_cp_id = None
         gw._ev_desired = None
         gw._ev_attempts = {"start": 0, "stop": 0}
         gw._ev_last_attempt = 0.0
@@ -7480,6 +7481,12 @@ class TestEvControl:
         gw._ev_unknown_warned = False
         gw.base = MagicMock()
         gw.base.components = _legacy_harness(gw)
+        storage = MagicMock(load=AsyncMock(return_value=None), save=AsyncMock(return_value=True))
+        gw.base.components.get_component.side_effect = {"storage": storage}.get
+        gw.base.args_from_apps_yaml = {"gateway_evc_control": evc_control, "gateway_evc_automatic": evc_automatic}
+        gw.base.get_arg.side_effect = lambda key, default, **kwargs: {"gateway_device_id": "fake", "gateway_mqtt_host": "fake.invalid", "gateway_mqtt_token": "fake"}.get(key, default)
+        gw.base.charger_owned_wiring = {}
+        gw.base.set_read_only_axle = False
         gw.base.set_read_only = False
         gw.published = []
 
@@ -7521,6 +7528,122 @@ class TestEvControl:
         for start_str, end_str in windows:
             result.append({"start": start_str, "end": end_str, "kwh": 5.0, "average": 20.0, "cost": 100.0})
         return result
+
+    def test_explicit_gateway_charge_point_cannot_follow_a_different_car(self):
+        """The selected full charge-point ID follows Car 3 after fresh planning, independently of another unit."""
+        import datetime as dt_mod
+
+        from charger_mapping import ChargerCarMapping
+
+        gw = self._make_gateway()
+        requested = {"SECOND-222222": 3}
+        gw.base.args_from_apps_yaml["gateway_evc_car_index"] = requested
+        gw.charger_control_setup("GatewayMQTT", "OCPP charger")
+        gw.car_mapping = ChargerCarMapping(gw, "gateway_evc_car_index", requested)
+        gw._ev_control_car_index = 0
+        gw._ev_mapping_ready = False
+        args = {"car_charging_energy": "sensor.first_car_energy"}
+        gw.get_arg = lambda key, default=None, **kwargs: args.get(key, default)
+        gw.set_arg = args.__setitem__
+        self._set_charger(gw, cp_id="SECOND-222222")
+        first = gw._last_ev_status.ev_chargers.add()
+        first.charge_point_id = "FIRST-111111"
+        first.connected = True
+        first.session_active = True
+        now = dt_mod.datetime.now(gw.local_tz)
+        gw.base.now_utc_exact = now
+        gw.base.plan_valid = True
+        gw.base.prediction_started = False
+        gw.base.plan_last_updated = now
+        gw.configure_mapped_ev_car(gw._last_ev_status)
+        assert gw._ev_control_cp_id == "SECOND-222222" and gw._ev_control_car_index == 3
+        assert args["num_cars"] == 4
+        assert args["car_charging_energy"] == ["sensor.first_car_energy", None, None, "sensor.predbat_gateway_ev_222222_session_energy"]
+        self._apply(gw)
+        assert gw.published == []
+
+        gw.base.plan_last_updated = now + dt_mod.timedelta(seconds=1)
+        gw.configure_mapped_ev_car(gw._last_ev_status)
+        requested_sensors = []
+        window = {"start": (now - dt_mod.timedelta(minutes=5)).strftime("%m-%d %H:%M:%S"), "end": (now + dt_mod.timedelta(minutes=15)).strftime("%m-%d %H:%M:%S")}
+
+        def get_state(entity, **kwargs):
+            requested_sensors.append(entity)
+            return [window]
+
+        gw.get_state_wrapper = get_state
+        assert gw._refresh_ev_windows()
+        assert requested_sensors == ["binary_sensor.predbat_car_charging_slot_3"]
+        self._set_charger(gw, status="SuspendedEVSE", cp_id="SECOND-222222")
+        self._apply(gw)
+        assert gw.published == []
+        self._set_charger(gw, cp_id="SECOND-222222")
+        self._apply(gw)
+        assert self._actions(gw) == ["SetChargingProfile", "RemoteStartTransaction"]
+        assert {message["charge_point_id"] for message in gw.published} == {"SECOND-222222"}
+
+        publish = gw._publish_raw
+
+        async def replace_after_profile(topic, payload):
+            await publish(topic, payload)
+            self._set_charger(gw, cp_id="FIRST-111111", session_active=True)
+            return True
+
+        gw.published.clear()
+        gw._ev_last_attempt = 0
+        gw._publish_raw = replace_after_profile
+        self._apply(gw)
+        assert self._actions(gw) == ["SetChargingProfile"]
+        assert gw._ev_control_cp_id is None
+        assert args["car_charging_energy"] == ["sensor.first_car_energy", None, None, None]
+        gw.published.clear()
+        self._apply(gw)
+        assert gw.published == []
+
+    def test_givenergy_cloud_and_gateway_cannot_both_write_to_an_ev_charger(self):
+        """An OCPP alias and a Cloud serial can describe the same charger on different car indices."""
+        from unittest.mock import AsyncMock
+
+        from gecloud import EVC_COMMAND_START
+        from tests.test_ge_cloud import MockGECloudDirect
+
+        config = {
+            "gateway_device_id": "pbgw_test",
+            "gateway_mqtt_host": "mqtt.example.invalid",
+            "gateway_mqtt_token": "fake",
+            "gateway_evc_automatic": True,
+            "gateway_evc_control": True,
+            "gateway_evc_car_index": {"CP10000001": 1},
+            "ge_cloud_automatic_evc": True,
+            "ge_cloud_evc_control": "enabled",
+            "ge_cloud_evc_car_index": {"EVC200": 3},
+        }
+        gw = self._make_gateway()
+        ge = MockGECloudDirect()
+        gw.base.args_from_apps_yaml = ge.base.args_from_apps_yaml = config
+        gw.base.get_arg.side_effect = lambda key, default, **kwargs: config.get(key, default)
+        ge.config_args.update(config)
+        ge.base.get_arg = ge.get_arg
+        cloud_call = AsyncMock(return_value={"success": True})
+        ge.async_get_inverter_data = cloud_call
+        self._set_charger(gw)
+        self._in_window(gw)
+        self._apply(gw)
+        assert not asyncio.run(gw._send_ev_command("CP10000001", {"action": "RemoteStartTransaction"}))
+        assert asyncio.run(ge.async_send_evc_command("uuid-for-EVC200", EVC_COMMAND_START, {})) is None
+        assert gw.published == []
+        cloud_call.assert_not_called()
+
+        config["gateway_evc_control"] = False
+        assert asyncio.run(ge.async_send_evc_command("uuid-for-EVC200", EVC_COMMAND_START, {})) == {"success": True}
+        cloud_call.assert_awaited_once()
+        config["gateway_evc_control"] = True
+        config["ge_cloud_evc_control"] = False
+        self._apply(gw)
+        assert self._actions(gw) == ["SetChargingProfile", "RemoteStartTransaction"]
+        # Cloud can owe a release even after its control setting was switched off.
+        assert asyncio.run(ge.async_send_evc_command("uuid-for-EVC200", EVC_COMMAND_START, {})) is None
+        cloud_call.assert_awaited_once()
 
     def test_refresh_ev_windows_parses_planned(self):
         """_refresh_ev_windows parses the planned attribute into (start_dt, end_dt) pairs."""
@@ -7908,6 +8031,7 @@ def test_ev_two_windows_through_planner(my_predbat):
     from unittest.mock import patch
 
     gw = TestEvControl()._make_gateway()
+    registry = gw.base.components
     gw.base = my_predbat
     gw.local_tz = pytz.UTC
     gw.dashboard_item = lambda entity_id, state=None, attributes=None, **kwargs: my_predbat.ha_interface.set_state(entity_id, state, attributes)
@@ -7952,7 +8076,8 @@ def test_ev_two_windows_through_planner(my_predbat):
         gw._refresh_ev_windows()
         asyncio.run(gw._apply_ev_charging_state())
 
-    with patch("gateway.datetime.datetime", FixedDateTime), _gw_clock(gw, step_clock):
+    config = {"gateway_evc_automatic": True, "gateway_evc_control": True, "gateway_device_id": "fake", "gateway_mqtt_host": "fake.invalid", "gateway_mqtt_token": "fake"}
+    with patch.object(my_predbat, "components", registry), patch.object(my_predbat, "args_from_apps_yaml", config, create=True), patch.dict(my_predbat.args, config), patch("gateway.datetime.datetime", FixedDateTime), _gw_clock(gw, step_clock):
         cycle(60, "Preparing", False)
         cycle(90, "Charging", True)
         cycle(95, "Finishing", False)  # firmware #501 preserves the plugged-in car after StopTransaction
@@ -8942,13 +9067,13 @@ class TestCommandAck:
         """When _publish_raw() reports the message was not sent (a hand-over to the gateway's loop
         abandoned after _PUBLISH_HANDOVER_SECONDS), publish_command does not log it as published and
         _send_ev_command reports failure, so neither caller claims a command went out when it did not."""
-        from types import SimpleNamespace
         from gateway import GatewayMQTT
         from unittest.mock import MagicMock
 
         gw = GatewayMQTT.__new__(GatewayMQTT)
         gw.log = MagicMock()
-        gw.base = SimpleNamespace(set_read_only=False)
+        gw.base = TestEvControl()._make_gateway().base
+        gw.gateway_evc_control = gw.gateway_evc_automatic = True
         gw._mqtt_connected = True
         gw._mqtt_client = object()
         gw.gateway_display_only = False

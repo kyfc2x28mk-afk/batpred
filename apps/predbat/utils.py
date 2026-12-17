@@ -506,7 +506,10 @@ DEBUG_EXCLUDE_LIST = [
     "battery_charge_rate_grid",
     "battery_discharge_rate_grid",
     "control_ledger",
+    "charger_force_hold_owners",
+    "charger_owned_wiring",
     "control_monitor",
+    "charger_auto_wired_sensors",
 ]
 
 

@@ -21,11 +21,13 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import json
 from car_charger_control import ChargerControlDeferred
+from charger_mapping import ChargerCarMapping
 from component_base import ComponentBase
 from fetch import Fetch
 from ohme import (
     CAR_DISCOVERY_ENTITY_SPEC,
     CHARGER_DISCOVERY_ENTITY_SPEC,
+    CONTROL_INTERVAL_SECONDS,
     ENERGY_TODAY_ENTITY,
     MAX_ENERGY_GAP_SECONDS,
     OHME_CONTROL_STATE,
@@ -324,6 +326,10 @@ def test_ohme(my_predbat=None):
         ("control_target_restore", _test_ohme_control_restores_target, "release restores the charger target"),
         ("control_hand_to_octopus", _test_ohme_control_hand_to_octopus, "handing to Octopus turns max charge off first"),
         ("force_hold_pauses_then_resumes", _test_ohme_force_hold_pauses_then_resumes, "a hold for an export pauses, then resumes the charger"),
+        ("explicit_car_index", _test_ohme_explicit_car_index, "Ohme device identity is used for per-car planning and hand-back"),
+        ("ohme_run_mapping", _test_ohme_run_mapping, "Production polling follows the explicitly mapped hardware",),
+        ("positional_with_explicit_peer", _test_ohme_positional_with_explicit_peer, "Positional Ohme wiring preserves an explicit peer's sensors"),
+        ("explicit_native_schedule", _test_ohme_explicit_native_schedule, "Ohme native schedule stays on its configured car"),
         ("force_hold_user_stop", _test_ohme_force_hold_leaves_a_user_stop_alone, "a hold leaves a charger the user paused paused"),
         ("force_saved_is_json", _test_ohme_force_saved_is_json, "a hold's saved state survives a restart"),
         ("force_unknown_defers", _test_ohme_force_unknown_status_defers, "a hold on a charger with no session read waits"),
@@ -1703,6 +1709,10 @@ class MockOhmeAPI(OhmeAPI):
         self.args = {}
         self.previous_values = {}
         self.base = MockOhmeBase(self)
+        self.car_mapping = ChargerCarMapping(self, "ohme_car_index", None)
+        self.mapped_mode_serial = None
+        self.mapped_modes = {}
+        self.mapped_supplier_detected = None
 
         # Create mock client
         self.client = MockOhmeApiClient()
@@ -2075,6 +2085,133 @@ def _ohme_requests(api):
     return paths
 
 
+def _test_ohme_run_mapping(my_predbat):
+    """The normal Ohme lifecycle must publish and drive Car 1, never Car 0."""
+
+    async def test():
+        """Poll the configured integration, leaving discovery, wiring and plan dispatch enabled."""
+        now = datetime.datetime(2026, 12, 12, 2, tzinfo=datetime.timezone.utc)
+        window = {"start": "12-12 02:00:00", "end": "12-12 02:05:00"}
+        api = _ohme_control_api(now=now - datetime.timedelta(minutes=5))
+        api.base.args_from_apps_yaml = {"ohme_car_index": 1}
+        api.car_mapping = ChargerCarMapping(api, "ohme_car_index", 1)
+        api.base.plan_valid = False
+        api.states[("binary_sensor.predbat_car_charging_slot_1", "planned")] = [window]
+        assert await api.run(0, True)
+        api._now_override = now
+        api.base.plan_valid = True
+        api.base.plan_last_updated = now
+        assert await api.run(300, False)
+        assert api.charger_control_plan_indices() == [1]
+        assert api.args["car_charging_planned"][0] is None
+        assert api.args["car_charging_planned"][1]
+        assert any("/max-charge" in str(entry) for entry in _ohme_requests(api)), _ohme_requests(api)
+        return 0
+
+    return run_async(test())
+
+
+def _test_ohme_explicit_car_index(my_predbat=None):
+    """The EDF car keeps its plan and an owed stop follows the original unit during rediscovery."""
+    api = _ohme_control_api()
+    api.client.serial = "original"
+    api.car_mapping = ChargerCarMapping(api, "ohme_car_index", {"original": 1})
+    api.mapped_modes["original"] = (75, True)
+    api.args["octopus_intelligent_slot"] = ["binary_sensor.edf_vw_dispatch"]
+    api.args["car_charging_now"] = ["sensor.vw_power"]
+    api.states[("binary_sensor.predbat_car_charging_slot_1", "planned")] = []
+    now = api.now_utc_exact
+    run_async(api.mapped_ohme_tick(now))
+    assert api.charger_control_plan_indices() == [1]
+    assert api.args["octopus_intelligent_slot"] == ["binary_sensor.edf_vw_dispatch"]
+    assert api.args["car_charging_now"] == ["sensor.vw_power", POWER_WATTS_ENTITY]
+    assert _ohme_requests(api) == []
+
+    api.base.plan_valid = True
+    api.base.plan_last_updated = now + datetime.timedelta(minutes=1)
+    now += datetime.timedelta(minutes=1)
+    api.client._charge_session = {"mode": "STOPPED", "power": {"watt": 0}}
+    run_async(api.mapped_ohme_tick(now))
+    assert _ohme_requests(api) == []
+    assert api.charger_control_state == {}
+    api.states[("binary_sensor.predbat_car_charging_slot_1", "planned")] = [_ohme_plan_window(now, now + datetime.timedelta(hours=1))]
+    run_async(api.mapped_ohme_tick(now))
+    assert _ohme_requests(api) == [], "A manual pause stays in place inside the mapped car's window"
+    api.states[("binary_sensor.predbat_car_charging_slot_1", "planned")] = []
+
+    api.client._charge_session = {"mode": "SMART_CHARGE", "power": {"watt": 0}}
+    run_async(api.mapped_ohme_tick(now))
+    assert any(path.endswith("/stop") for path in _ohme_requests(api))
+    assert api.charger_control_state == {"original": False}
+
+    api.client.serial = "replacement"
+    run_async(api.mapped_ohme_tick(now))
+    assert _ohme_requests(api) == []
+    assert api.charger_control_plan_indices() == []
+    assert api.args["car_charging_now"] == ["sensor.vw_power", None]
+    assert api.charger_control_state == {"original": False}
+    assert api.control_saved_target is None
+    assert api.charger_control_extra_state()["mapped_modes"] == {"original": (75, True)}
+
+    api.client.serial = "original"
+    api.client._charge_session = {"mode": "STOPPED", "power": {"watt": 0}}
+    run_async(api.mapped_ohme_tick(now))
+    paths = _ohme_requests(api)
+    assert len(paths) == 3, paths
+    assert "max-charge?enabled=false" in paths[0]
+    assert "/charge-rules/" in paths[1]
+    assert paths[2].endswith("/resume")
+    assert api.charger_control_state == {}
+    return 0
+
+
+def _test_ohme_positional_with_explicit_peer(my_predbat=None):
+    """Legacy Car 0 wiring cannot overwrite explicit assignments to the other cars."""
+    api = _ohme_control_api()
+    api.base.args_from_apps_yaml = {"hypervolt_car_index": 1}
+    args = ("car_charging_energy", "car_charging_power", "car_charging_planned", "car_charging_plugged", "octopus_intelligent_slot", "octopus_intelligent_planned_slot", "octopus_ready_time", "octopus_charge_limit")
+    for key in args:
+        api.args[key] = [None, f"sensor.peer_{key}"]
+    run_async(api.automatic_config())
+    api.wire_car_slots()
+    for key in args:
+        assert api.args[key][1] == f"sensor.peer_{key}"
+    assert api.args["car_charging_planned"][0] == "binary_sensor.predbat_ohme_connected"
+    assert api.args["car_charging_energy"][0] == ENERGY_TODAY_ENTITY
+    assert api.args["car_charging_power"][0] == POWER_WATTS_ENTITY
+    assert api.args["octopus_intelligent_slot"][0] == "binary_sensor.predbat_ohme_slot_active"
+
+    api = _ohme_control_api()
+    api.client.serial = "OHME1"
+    api.base.args_from_apps_yaml = {"hypervolt_car_index": 0}
+    api.charger_control_active = False
+    api.charger_control_loaded = True
+    api.charger_control_state = {"OHME1": False}
+    run_async(api.run(CONTROL_INTERVAL_SECONDS, False))
+    assert any(path.endswith("/resume") for path in _ohme_requests(api))
+    assert api.charger_control_state == {}
+    return 0
+
+
+def _test_ohme_explicit_native_schedule(my_predbat=None):
+    """Ohme's own schedule fills the mapped car slot while EDF and the supplier owner stay in place."""
+    api = _ohme_control_api()
+    api.client.serial = "original"
+    api.ohme_control = False
+    api.car_mapping = ChargerCarMapping(api, "ohme_car_index", 1)
+    api.args["octopus_intelligent_slot"] = ["binary_sensor.edf_vw_dispatch"]
+    api.update_mapped_ohme_policy()
+    now = api.now_utc_exact
+    run_async(api.mapped_ohme_tick(now))
+    assert api.charger_control_plan_indices() == [1]
+    assert api.args["octopus_intelligent_slot"] == ["binary_sensor.edf_vw_dispatch", "binary_sensor.predbat_ohme_slot_active"]
+    run_async(api.mapped_ohme_tick(now))
+    assert api.charger_control_plan_indices() == [1]
+    assert api.base.car_slot_owner is None
+    assert _ohme_requests(api) == []
+    return 0
+
+
 def _test_ohme_force_hold_pauses_then_resumes(my_predbat=None):
     """A hold for an export records the charger was not paused, pauses it, confirms the stop, then resumes it and confirms the hand-back"""
     print("**** Running test_ohme_force_hold_pauses_then_resumes ****")
@@ -2152,6 +2289,7 @@ def _test_ohme_force_hold_runs_without_control(my_predbat=None):
     api = _ohme_control_api(now=tz.localize(datetime.datetime(2026, 8, 22, 23, 30)))
     api.update_success_timestamp = lambda: None
     api.charger_control_active = False
+    api.base.components.components["storage"] = AsyncMock()
     api.args["car_charging_cancel_for_export"] = True
     api.states[("binary_sensor.predbat_car_charging_slot", "cancelled_for_export")] = [window]
     run_async(api.run(seconds=60, first=False))

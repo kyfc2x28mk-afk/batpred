@@ -1032,15 +1032,20 @@ whether you are within an Octopus Energy "smart charge" slot
 - **ohme_login** - Ohme EV charger account login
 - **ohme_password** - Password for above Ohme account
 - **ohme_automatic_octopus_intelligent** - Controls whether Predbat talks directly to the above Ohme account
+- **gateway_evc_car_index** - Optional zero-based car index or mapping from one full quoted OCPP charge-point ID to a car index. Requires `gateway_evc_automatic`. Omit to keep the default Car 0 registration. For example, `gateway_evc_car_index: 1` uses Car 1. See [Gateway OCPP EV charger](ev-chargers.md#givenergy-gateway-ocpp-ev-charger).
+- **ge_cloud_evc_car_index** - Optional zero-based car index for one GivEnergy Cloud charger, or a mapping of quoted charger serials to car indices. Requires `ge_cloud_automatic_evc`. Omit to keep serial order from Car 0. For example, `ge_cloud_evc_car_index: 1` uses Car 1.
+- **ohme_car_index** - Optional zero-based car index or mapping of a quoted Ohme device ID to a car index. Requires `ohme_automatic` and a single-device Ohme account. For example, `ohme_car_index: 1` uses Car 1. Omit to retain the existing Car 0 and automatic schedule setup.
 - **wallbox_username** - Wallbox EV charger account email address
 - **wallbox_password** - Password for the above Wallbox account
 - **wallbox_automatic** - Register the Wallbox chargers with Predbat as cars (default `True`)
+- **wallbox_car_index** - Optional zero-based car index for one Wallbox or mapping of quoted Wallbox charger IDs to car indices. Requires `wallbox_automatic`. Omit to keep charger order from Car 0. For example, `wallbox_car_index: 1` uses Car 1.
 - **wallbox_control** - Let Predbat pause and resume the Wallbox chargers from its own car charging plan (default `False`)
 - **wallbox_poll_seconds** - How often to poll the Wallbox cloud in seconds (default `120`)
 - **hypervolt_username** - Hypervolt EV charger account email address
 - **hypervolt_password** - Password for the above Hypervolt account
 - **hypervolt_automatic** - Register the Hypervolt chargers with Predbat as cars (default `True`)
-- **hypervolt_control** - Let Predbat stop and start the Hypervolt chargers from its own car charging plan (default `False`)
+- **hypervolt_control** - Let Predbat stop and start the Hypervolt chargers from its own car charging plan (default `False`). With `hypervolt_car_index` set, read-only mode blocks all charger commands, including hand-back.
+- **hypervolt_car_index** - Optional zero-based car index for one Hypervolt or a mapping of quoted hardware IDs to car indices. Requires `hypervolt_automatic`. Omit it to use charger order from Car 0. For example, `hypervolt_car_index: 1` assigns a single Hypervolt to Car 1.
 
 ## myenergi Integration
 
@@ -1071,6 +1076,7 @@ no hub, use the serial of the device acting as one, which is the Zappi or Eddi t
 - **myenergi_token_expires_at** - OAuth access token expiry, used to trigger a refresh
 - **myenergi_automatic** - Set to `false` to stop Predbat wiring the device sensors into **car_charging_energy**, **car_charging_planned** and **iboost_energy_today** automatically (default: `true`)
 - **myenergi_automatic_zappi** - Set to `false` to wire only the Eddi half of the automatic configuration, leaving your Zappis out of **car_charging_energy**, **car_charging_planned**, **car_charging_power** and **car_charging_now** (default: `true`). This is what to use if you have an Eddi but charge your car with a different make of charger - turning **myenergi_automatic** off instead would drop the **iboost_energy_today** wiring too
+- **myenergi_car_index** - Optional zero-based car index for one Zappi or mapping of quoted Zappi serials to car indices. Omit to keep serial order from Car 0. For example, `myenergi_car_index: 1` uses Car 1. See [myenergi Zappi direct integration](ev-chargers.md#myenergi-zappi-direct-integration) for supplier pairing.
 - **myenergi_automatic_eddi** - Set to `false` to wire only the Zappi half of the automatic configuration, leaving your Eddi out of **iboost_energy_today** (default: `true`). This is what to use if your hot water diversion is handled elsewhere but you still want your Zappis wired as cars
 - **myenergi_enable_controls** - Set to `false` for monitor-only operation (default: `true`)
 - **myenergi_poll_seconds** - Poll interval in seconds, rounded to the nearest whole multiple of 60, minimum 60 and maximum 1800 (default: `60`)

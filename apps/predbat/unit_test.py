@@ -172,6 +172,7 @@ from tests.test_saving_session import (
 from tests.test_secrets import run_secrets_tests
 from tests.test_env_config import run_env_config_tests
 from tests.test_ge_cloud import test_ge_cloud
+from tests.test_charger_mapping_safety import test_charger_mapping_safety
 from tests.test_teslemetry import test_teslemetry
 from tests.test_teslemetry_sim import run_teslemetry_sim_tests
 from tests.test_teslemetry_soc_estimate import run_teslemetry_soc_estimate_tests
@@ -1085,6 +1086,7 @@ def main():
         ("allocate_export", run_allocate_export_tests, "Export rate allocator tests", False),
         # GE Cloud unit tests
         ("ge_cloud", test_ge_cloud, "GE Cloud comprehensive tests (API, devices, EVC, inverter ops, events, publishing, config, downloads, cache)", False),
+        ("charger_mapping_safety", test_charger_mapping_safety, "Charger mapping safety, ownership and production polling", False),
         ("teslemetry", test_teslemetry, "Teslemetry Tesla Powerwall component tests (data path, control, tariff)", False),
         ("teslemetry_sim", run_teslemetry_sim_tests, "Teslemetry simulated Powerwall: execute to device over a freeze charge (GH#6046)", False),
         ("teslemetry_soc_estimate", run_teslemetry_soc_estimate_tests, "Teslemetry SoC estimated between Tesla's ~5 minute percentage_charged updates", False),

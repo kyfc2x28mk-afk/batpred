@@ -29,6 +29,7 @@ from const import TIME_FORMAT_HA, DISPATCH_SOURCE_CHARGER_SCHEDULE
 from component_base import ComponentBase, new_http_session, writes
 from coordinator import car_record, charger_record
 from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from charger_mapping import CHARGER_WIRING_LOCK, ChargerCarMapping, configured_charger_car_indices, mapped_charger_control_tick, raise_charger_car_count
 from predbat_metrics import record_api_call
 
 GOOGLE_API_KEY = "AIzaSyC8ZeZngm33tpOXLpbXeKfwtyZ1WrkbdBY"  # cspell:disable-line
@@ -237,13 +238,17 @@ class ChargerPower:
 class OhmeAPI(ComponentBase, CarChargerControl):
     """Ohme API component for EV charger integration."""
 
-    def initialize(self, email, password, ohme_automatic=False, ohme_automatic_octopus_intelligent=None, ohme_control=False):
+    def initialize(self, email, password, ohme_automatic=False, ohme_automatic_octopus_intelligent=None, ohme_control=False, ohme_car_index=None):
         """Initialise the Ohme API component"""
         self.email = email
         self.password = password
         self.client = OhmeApiClient(email, password, self.log, self.http_session)
         self.queued_events = []
         self.ohme_automatic = ohme_automatic
+        self.car_mapping = ChargerCarMapping(self, "ohme_car_index", ohme_car_index)
+        self.mapped_mode_serial = None
+        self.mapped_modes = {}
+        self.mapped_supplier_detected = None
         # Tri-state: True/False force the Intelligent wiring on or off, None auto-detects it
         self.ohme_automatic_octopus_intelligent = ohme_automatic_octopus_intelligent
         self.ohme_control = parse_control_setting(ohme_control)
@@ -319,28 +324,35 @@ class OhmeAPI(ComponentBase, CarChargerControl):
             refresh = True
 
         if first or refresh or (seconds % (30 * 60)) == 0:
+            # The account-wide session/rule API cannot establish which charger owns a rule on a multi-charger account.
+            self.client.explicit_car_binding = self.car_mapping.enabled
             await self.client.async_update_device_info()
             # Advanced settings are broken in latest API
             # await self.client.async_get_advanced_settings()
+        self.select_saved_modes(self.client.serial)
 
         poll = first or refresh or (seconds % 120) == 0
 
         # Who schedules the charge is decided ahead of the publish, as it sets how the session slots
         # are published. Re-decided on every poll rather than once, so a move on or off an Octopus
         # Intelligent tariff is picked up without a restart - see update_slot_mode()
+        car_zero_reserved = 0 in configured_charger_car_indices(self.base)
         if poll and self.client.serial:
-            await self.update_slot_mode()
+            if self.car_mapping.enabled:
+                self.update_mapped_ohme_policy()
+            elif not car_zero_reserved:
+                await self.update_slot_mode()
 
-        if poll:
+        if poll and (self.client.serial or not self.car_mapping.enabled):
             await self.client.async_get_charge_session()
             await self.publish_data()
 
-        if first and self.client.serial and self.ohme_automatic:
+        if first and self.client.serial and self.ohme_automatic and not self.car_mapping.enabled and not car_zero_reserved:
             await self.automatic_config()
         # After the publish, so the slots already read the new way when the args move. Compared
         # against what was last wired rather than done on the change alone: if the session fetch or
         # the publish above fails, this is skipped, and has to still be owed on the next poll
-        if poll and self.client.serial and (self.slot_mode != self.slot_mode_applied or self.slot_source != self.slot_source_applied):
+        if poll and self.client.serial and not self.car_mapping.enabled and not car_zero_reserved and (self.slot_mode != self.slot_mode_applied or self.slot_source != self.slot_source_applied):
             await self.apply_slot_mode()
             self.slot_mode_applied = self.slot_mode
             self.slot_source_applied = self.slot_source
@@ -353,9 +365,17 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         self.refresh_discovery()
 
         # With ohme_control off - Octopus driving the charger - only a hold for a slot cancelled for an export runs
-        if (seconds % CONTROL_INTERVAL_SECONDS) == 0 and (self.charger_control_active or self.charger_control_force_tick_wanted()):
+        owed_reserved_charger = car_zero_reserved and bool(self.charger_control_state)
+        if (seconds % CONTROL_INTERVAL_SECONDS) == 0 and (self.car_mapping.enabled or self.charger_control_active or self.charger_control_force_tick_wanted() or owed_reserved_charger):
             try:
-                if self.charger_control_active:
+                if self.car_mapping.enabled:
+                    if self.charger_control_active:
+                        self.charger_control_publish_guest("ohme")
+                    await self.mapped_ohme_tick(self.now_utc_exact)
+                elif car_zero_reserved:
+                    await self.charger_control_force_hold_tick(self.now_utc_exact, release_only=True)
+                    await self.charger_control_release()
+                elif self.charger_control_active:
                     self.charger_control_publish_guest("ohme")
                     await self.charger_control_tick(self.now_utc_exact)
                 else:
@@ -391,6 +411,76 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         self.charger_control_active = True
         self.log("Info: Ohme API: Predbat-led charge control enabled")
 
+    def update_mapped_ohme_policy(self):
+        """Check whether a supplier drives this charger without claiming the site's dispatch arguments."""
+        native_intelligent = self.octopus_intelligent_wanted()
+        blocked = bool(native_intelligent or self.octopus_drives_ohme)
+        if blocked != self.mapped_supplier_detected:
+            self.mapped_supplier_detected = blocked
+            self.enable_control(blocked)
+        self.charger_slots = not (self.ohme_control or blocked or self.mapped_ohme_supplier_pair())
+        self.slot_mode = SLOT_MODE_CHARGER if self.charger_slots else None
+
+    def mapped_ohme_supplier_pair(self):
+        """Whether the configured device is deliberately paired with an existing supplier car."""
+        value = self.car_mapping.value
+        selection = value.get(str(self.client.serial)) if isinstance(value, dict) else None
+        return isinstance(selection, dict) and selection.get("supplier_controlled") is True
+
+    def explicit_car_sensors(self, key, client):
+        """Ohme's telemetry and any native charger schedule, bound to the confirmed device ID."""
+        sensors = {
+            "car_charging_energy": ENERGY_TODAY_ENTITY,
+            "car_charging_planned": "binary_sensor.predbat_ohme_connected",
+            "car_charging_plugged": "binary_sensor.predbat_ohme_plugged",
+            "car_charging_power": POWER_WATTS_ENTITY,
+            "car_charging_now": POWER_WATTS_ENTITY,
+            "car_charging_soc": BATTERY_PERCENT_ENTITY,
+        }
+        if self.charger_slots:
+            sensors.update(
+                {
+                    "octopus_intelligent_slot": SLOT_ACTIVE_ENTITY,
+                    "octopus_ready_time": CAR_DISCOVERY_ENTITY_SPEC["octopus_ready_time"]["entity_id"],
+                    "octopus_charge_limit": CAR_DISCOVERY_ENTITY_SPEC["octopus_charge_limit"]["entity_id"],
+                }
+            )
+        return sensors
+
+    def charger_inventory(self):
+        """Resolve live control handles and the account inventory for assignment checks."""
+        serial = str(self.client.serial) if self.client.serial else None
+        devices = [(serial, serial, self.client)] if serial else []
+        listed = self.client.listed_serials if self.client.explicit_car_binding else ({serial} if serial else set())
+        return devices, listed
+
+    async def mapped_ohme_tick(self, now):
+        """Drive the selected Ohme only, retaining the saved target under the original serial."""
+        serial = str(self.client.serial) if self.client.serial else None
+        if not self.charger_control_loaded and not await self.charger_control_load_enabled():
+            return
+        self.select_saved_modes(serial)
+        allow_mapping = self.ohme_automatic and (not self.mapped_supplier_detected or self.mapped_ohme_supplier_pair())
+        requirement = "ohme_automatic and a verified supplier pairing" if self.mapped_supplier_detected else "ohme_automatic"
+        await mapped_charger_control_tick(self, now, requirement, allow_mapping, *self.charger_inventory(), self.explicit_car_sensors, keep_user_sensors=("car_charging_now", "car_charging_soc"))
+
+    def charger_control_export_readable(self, client):
+        """Ignore missing modes and a session left over from an earlier poll."""
+        updated = client.last_success_timestamp
+        return updated is not None and 0 <= (datetime.datetime.now(timezone.utc) - updated).total_seconds() < CONTROL_INTERVAL_SECONDS and self.charger_mode() is not None
+
+    def charger_control_stop_observed(self, client):
+        """An explicit pause reported by the charger can settle a lost reply."""
+        return self.charger_mode() == ChargerMode.PAUSED
+
+    def charger_control_stop_needed(self, client):
+        """Leave a manual Pause unowned in explicit assignment mode."""
+        return not self.car_mapping.enabled or self.charger_mode() not in (None, ChargerMode.PAUSED)
+
+    def charger_control_start_allowed(self, key, client):
+        """A reported pause may only be undone if it belongs to Predbat."""
+        return self.charger_mode() != ChargerMode.PAUSED or self.charger_control_state.get(key) is False
+
     def charger_mode(self):
         """
         The charger's current mode, or None when there is no session to read it from.
@@ -411,6 +501,8 @@ class OhmeAPI(ComponentBase, CarChargerControl):
 
     def charger_control_chargers(self):
         """The one Ohme charger on the account, which follows car 0."""
+        if self.car_mapping.enabled:
+            return [(str(self.client.serial), self.client)] if self.client.serial else []
         return [(self.client.serial or "ohme", self.client)]
 
     def charger_control_car_plugged(self, client):
@@ -434,12 +526,43 @@ class OhmeAPI(ComponentBase, CarChargerControl):
             return mode is not ChargerMode.MAX_CHARGE
         return mode is not ChargerMode.PAUSED
 
+    def select_saved_modes(self, serial):
+        """Use a target saved for this physical charger, even after disabling explicit mapping."""
+        serial = str(serial) if serial else None
+        if serial == self.mapped_mode_serial or not (self.car_mapping.enabled or self.mapped_modes):
+            return
+        self.mapped_mode_serial = serial
+        self.control_saved_target, self.control_max_charge_started = self.mapped_modes.get(serial, (None, False))
+
     def charger_control_extra_state(self):
         """Save the charger's own target and whether Predbat started max charge, which a release needs."""
-        return {"saved_target": self.control_saved_target, "max_charge_started": self.control_max_charge_started}
+        result = {"saved_target": self.control_saved_target, "max_charge_started": self.control_max_charge_started}
+        if self.mapped_mode_serial:
+            key = self.mapped_mode_serial
+            if self.control_saved_target is not None or self.control_max_charge_started:
+                self.mapped_modes[key] = (self.control_saved_target, self.control_max_charge_started)
+            else:
+                self.mapped_modes.pop(key, None)
+        if self.mapped_modes:
+            result["mapped_modes"] = self.mapped_modes.copy()
+        return result
 
     def charger_control_restore_extra(self, saved):
         """Restore what charger_control_extra_state() saved, keeping anything this session already knows."""
+        raw_modes = saved.get("mapped_modes")
+        if isinstance(raw_modes, dict):
+            for key, mode in raw_modes.items():
+                if isinstance(key, str) and isinstance(mode, (list, tuple)) and len(mode) == 2:
+                    self.mapped_modes[key] = (mode[0], bool(mode[1]))
+            self.select_saved_modes(self.client.serial)
+            return
+        if self.car_mapping.enabled:
+            # An older one-charger installation has one saved target and one recorded owner.
+            if len(self.charger_control_state) == 1:
+                key = next(iter(self.charger_control_state))
+                if key != "ohme":
+                    self.mapped_modes[key] = (saved.get("saved_target"), bool(saved.get("max_charge_started")))
+            return
         if self.control_saved_target is None and isinstance(saved.get("saved_target"), (int, float)):
             self.control_saved_target = saved["saved_target"]
         if saved.get("max_charge_started"):
@@ -457,12 +580,17 @@ class OhmeAPI(ComponentBase, CarChargerControl):
             self.control_max_charge_started = True
         else:
             self.log("Info: Ohme API: Outside the charge plan, pausing the charger")
+            # A successful POST may have an empty body. Only transport errors imply an unknown result.
             await client.async_pause_charge()
 
     @writes
     async def charger_control_release_one(self, client, charge):
         """Hand the charger back to Ohme's own smart schedule."""
         self.log("Info: Ohme API: Releasing the charger back to Ohme")
+        self.select_saved_modes(client.serial)
+        if self.car_mapping.enabled or self.mapped_mode_serial:
+            await self.restore_ohme_schedule(client, charge)
+            return
         if not charge:
             await client.async_resume_charge()
         await client.async_max_charge(False)
@@ -483,12 +611,23 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         only returns it to Ohme's smart schedule, which Octopus drives.
         """
         self.log("Info: Ohme API: Octopus Intelligent drives the charger, handing it back")
-        # Only undo a max charge Predbat started - one the user set themselves is not ours to cancel
+        self.select_saved_modes(client.serial)
+        await self.restore_ohme_schedule(client, charge)
+
+    async def restore_ohme_schedule(self, client, charge):
+        """Restore this serial's target before resuming. The client is reused across discoveries."""
+        key = str(client.serial)
         if charge or self.control_max_charge_started:
-            await client.async_max_charge(False)
+            accepted = await client.async_max_charge(False)
+            self.charger_control_check_release(key, client)
+            if self.car_mapping.enabled and accepted is False:
+                raise ChargerControlDeferred()
             self.control_max_charge_started = False
         if self.control_saved_target is not None:
-            await client.async_set_target(target_percent=self.control_saved_target)
+            accepted = await client.async_set_target(target_percent=self.control_saved_target)
+            self.charger_control_check_release(key, client)
+            if self.car_mapping.enabled and accepted is False:
+                raise ChargerControlDeferred()
             self.control_saved_target = None
         if not charge:
             await client.async_resume_charge()
@@ -518,10 +657,16 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         """
         status = self.force_status(client)
         if not isinstance(saved, dict) or "was_paused" not in saved:
+            self.charger_control_prepare_force_pause(client.serial or "ohme", True)
             return {"was_paused": status is ChargerStatus.PAUSED}
         if status not in OHME_FORCE_STOPPED:
             self.log("Info: Ohme API: pausing the charger for a hold for an export")
-            await client.async_pause_charge()
+            async with self.charger_control_force_attempt(client.serial or "ohme", client, (AuthException, OhmeRefusedError)):
+                # The session can disappear while storage is pending.
+                self.force_status(client)
+                # A successful Ohme POST may return an empty body.
+                await client.async_pause_charge()
+                self.charger_control_prepare_force_pause(client.serial or "ohme", False)
         return saved
 
     def charger_control_force_stopped(self, client, saved):
@@ -754,8 +899,8 @@ class OhmeAPI(ComponentBase, CarChargerControl):
             self.charger_slots_blocked = None
             return False
         existing = self.get_arg("octopus_intelligent_slot", default=None, indirect=False)
-        if isinstance(existing, list) and len(existing) == 1:
-            existing = existing[0]
+        if configured_charger_car_indices(self.base) or (isinstance(existing, list) and len(existing) == 1):
+            existing = self.car_zero_arg("octopus_intelligent_slot")
         # An unmatched regex from the apps.yaml default is still its literal "re:" string at this
         # point, as it is for car_charging_energy in automatic_config() - that is not a real entity
         if existing and existing != SLOT_ACTIVE_ENTITY and not (isinstance(existing, str) and existing.startswith("re:")) and not self.dispatch_sensor_spent(existing):
@@ -790,25 +935,24 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         wiring is deliberately separate - see automatic_config_octopus_intelligent().
         """
         self.log("Info: Ohme API: Registering the Ohme charger as a car")
-        if self.get_arg("num_cars", 0) < 1:
-            self.set_arg("num_cars", 1)
-        self.set_arg("car_charging_planned", ["binary_sensor.predbat_ohme_connected"])
+        raise_charger_car_count(self, 1)
+        self.charger_control_set_positional_arg("car_charging_planned", ["binary_sensor.predbat_ohme_connected"], direct=True)
         # The connected sensor above turns off once a charge finishes, so whether the cable is in is its own sensor
-        self.set_arg("car_charging_plugged", ["binary_sensor.predbat_ohme_plugged"])
+        self.charger_control_set_positional_arg("car_charging_plugged", ["binary_sensor.predbat_ohme_plugged"], direct=True)
         # Ohme only knows the SoC of a car it has an API link to, and reads 0 otherwise, so a car
         # SoC sensor the user set in apps.yaml for car 0 (from the car's own integration) is kept (#6475).
         # Otherwise Ohme's sensor goes in car 0's place, keeping any entries the user gave other cars
         if self.user_car_soc_configured():
-            self.set_arg_auto("car_charging_soc", [BATTERY_PERCENT_ENTITY], overwrite=False)
+            self.charger_control_set_positional_arg("car_charging_soc", [BATTERY_PERCENT_ENTITY], overwrite=False)
         else:
             existing = self.get_arg("car_charging_soc", default=None, indirect=False)
             others = existing[1:] if isinstance(existing, list) else []
-            self.set_arg("car_charging_soc", [BATTERY_PERCENT_ENTITY] + others)
+            self.charger_control_set_positional_arg("car_charging_soc", [BATTERY_PERCENT_ENTITY] + others, direct=True)
         # Whether the car is drawing power, which Octopus Intelligent slot confirmation and the battery hold
         # for the car both read - a power sensor counts as charging from CAR_CHARGING_NOW_POWER_W. Bound
         # whoever owns car_charging_energy below, as it is the Ohme charger drawing the power either way.
         # Only its live state is read, so a sensor the user chose in apps.yaml (the car's own, say) is kept
-        self.set_arg_auto("car_charging_now", [POWER_WATTS_ENTITY], overwrite=False)
+        self.charger_control_set_positional_arg("car_charging_now", [POWER_WATTS_ENTITY], overwrite=False)
 
         # Wire up the delivered-energy sensor so car_charging_hold can subtract car charging
         # precisely instead of falling back to the car_charging_threshold heuristic. This runs
@@ -818,17 +962,17 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         # A list of one is how several components hand over a single entity, so unwrap it before
         # comparing - otherwise an explicit ["sensor.predbat_ohme_energy_today"] looks third-party
         existing = self.get_arg("car_charging_energy", default=None, indirect=False)
-        if isinstance(existing, list) and len(existing) == 1:
+        if isinstance(existing, list) and existing and (len(existing) == 1 or configured_charger_car_indices(self.base)):
             existing = existing[0]
         # Ohme already owns the energy figure when the entity configured is its own, whether that
         # was set here on a previous run or written into apps.yaml by hand (#4715 review)
         if (not existing) or (isinstance(existing, str) and existing.startswith("re:")) or existing == ENERGY_TODAY_ENTITY:
-            self.set_arg_auto("car_charging_energy", ENERGY_TODAY_ENTITY)
+            self.charger_control_set_positional_arg("car_charging_energy", ENERGY_TODAY_ENTITY)
             # Live charge power, for the web power flow diagram and the predbat.car_charging_power
             # sensor. Deliberately tied to the same decision as the energy sensor above: the two
             # have to describe the same charger, so when another charger owns the energy figure
             # Ohme's own power reading is left out rather than reported beside it.
-            self.set_arg_auto("car_charging_power", POWER_WATTS_ENTITY)
+            self.charger_control_set_positional_arg("car_charging_power", POWER_WATTS_ENTITY)
         else:
             self.log("Info: Ohme API: Leaving car_charging_energy set to {} rather than using {}".format(existing, ENERGY_TODAY_ENTITY))
 
@@ -883,6 +1027,18 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         self.log("Info: Ohme API: Predbat is not controlling the charger, taking the car charging plan from Ohme's own schedule")
         self.wire_car_slots()
 
+    def car_zero_arg(self, arg):
+        """Read the positional car's entry while leaving higher indices to their owners."""
+        entries = self.charger_config_entries(self.get_arg(arg, None, indirect=False))
+        return entries[0] if entries else None
+
+    def clear_car_zero_arg(self, arg, expected):
+        """Clear only the matching Car 0 value, retaining the legacy empty form for scalar apps."""
+        with CHARGER_WIRING_LOCK:
+            entries = self.charger_config_entries(self.get_arg(arg, None, indirect=False))
+            if entries and entries[0] == expected:
+                self.set_arg(arg, [None] + entries[1:] if len(entries) > 1 else [])
+
     def clear_car_slots(self):
         """
         Take the car slot args back off the Ohme entities, where they are still on them.
@@ -891,15 +1047,17 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         over from Intelligent, where Predbat plans the charge itself. Wiring that has since been
         pointed elsewhere, by the Octopus component or the user, is not ours to clear.
         """
-        existing = self.get_arg("octopus_intelligent_slot", default=None, indirect=False)
-        if isinstance(existing, list) and len(existing) == 1:
-            existing = existing[0]
-        if existing != SLOT_ACTIVE_ENTITY:
+        if self.car_zero_arg("octopus_intelligent_slot") != SLOT_ACTIVE_ENTITY:
             return
         self.log("Info: Ohme API: The Ohme slots are no longer the car charging plan, clearing the car slot wiring")
-        self.set_arg("octopus_intelligent_slot", [])
-        self.set_arg("octopus_ready_time", [])
-        self.set_arg("octopus_charge_limit", [])
+        if configured_charger_car_indices(self.base):
+            self.clear_car_zero_arg("octopus_intelligent_slot", SLOT_ACTIVE_ENTITY)
+            for arg in ("octopus_ready_time", "octopus_charge_limit"):
+                self.clear_car_zero_arg(arg, CAR_DISCOVERY_ENTITY_SPEC[arg]["entity_id"])
+        else:
+            self.set_arg("octopus_intelligent_slot", [])
+            self.set_arg("octopus_ready_time", [])
+            self.set_arg("octopus_charge_limit", [])
 
     def clear_planned_slots(self):
         """
@@ -908,33 +1066,27 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         For leaving the wiring wire_planned_slots() made, where octopus_intelligent_slot was never
         Ohme's and so clear_car_slots() finds nothing to do. Anything since pointed elsewhere is left.
         """
-        existing = self.get_arg("octopus_intelligent_planned_slot", default=None, indirect=False)
-        if isinstance(existing, list) and len(existing) == 1:
-            existing = existing[0]
-        if existing != SLOT_ACTIVE_ENTITY:
+        if self.car_zero_arg("octopus_intelligent_planned_slot") != SLOT_ACTIVE_ENTITY:
             return
-        self.set_arg("octopus_intelligent_planned_slot", [])
-        slot = self.get_arg("octopus_intelligent_slot", default=None, indirect=False)
-        if isinstance(slot, list) and len(slot) == 1:
-            slot = slot[0]
+        self.clear_car_zero_arg("octopus_intelligent_planned_slot", SLOT_ACTIVE_ENTITY)
+        slot = self.car_zero_arg("octopus_intelligent_slot")
         if self.dispatch_sensor_spent(slot):
-            self.set_arg("octopus_intelligent_slot", [])
+            if configured_charger_car_indices(self.base):
+                self.clear_car_zero_arg("octopus_intelligent_slot", slot)
+            else:
+                self.set_arg("octopus_intelligent_slot", [])
         for arg in ("octopus_ready_time", "octopus_charge_limit"):
-            current = self.get_arg(arg, default=None, indirect=False)
-            if isinstance(current, list) and len(current) == 1:
-                current = current[0]
-            if current == CAR_DISCOVERY_ENTITY_SPEC[arg]["entity_id"]:
-                self.set_arg(arg, [])
+            self.clear_car_zero_arg(arg, CAR_DISCOVERY_ENTITY_SPEC[arg]["entity_id"])
 
     def wire_car_slots(self):
         """
         Point the car slot args at the Ohme entities.
         """
-        self.set_arg("octopus_intelligent_slot", SLOT_ACTIVE_ENTITY)
+        self.charger_control_set_positional_arg("octopus_intelligent_slot", SLOT_ACTIVE_ENTITY, direct=True)
         # The slot sensor now carries the planned slots as well, nothing is read beside it
-        self.set_arg("octopus_intelligent_planned_slot", [])
-        self.set_arg("octopus_ready_time", CAR_DISCOVERY_ENTITY_SPEC["octopus_ready_time"]["entity_id"])
-        self.set_arg("octopus_charge_limit", CAR_DISCOVERY_ENTITY_SPEC["octopus_charge_limit"]["entity_id"])
+        self.charger_control_set_positional_arg("octopus_intelligent_planned_slot", [], direct=True)
+        self.charger_control_set_positional_arg("octopus_ready_time", CAR_DISCOVERY_ENTITY_SPEC["octopus_ready_time"]["entity_id"], direct=True)
+        self.charger_control_set_positional_arg("octopus_charge_limit", CAR_DISCOVERY_ENTITY_SPEC["octopus_charge_limit"]["entity_id"], direct=True)
 
     def wire_planned_slots(self):
         """
@@ -943,9 +1095,9 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         The ready time and charge limit are Ohme's either way: they are set on the charger, which is
         what Octopus is scheduling.
         """
-        self.set_arg("octopus_intelligent_planned_slot", [SLOT_ACTIVE_ENTITY])
-        self.set_arg("octopus_ready_time", CAR_DISCOVERY_ENTITY_SPEC["octopus_ready_time"]["entity_id"])
-        self.set_arg("octopus_charge_limit", CAR_DISCOVERY_ENTITY_SPEC["octopus_charge_limit"]["entity_id"])
+        self.charger_control_set_positional_arg("octopus_intelligent_planned_slot", [SLOT_ACTIVE_ENTITY], direct=True)
+        self.charger_control_set_positional_arg("octopus_ready_time", CAR_DISCOVERY_ENTITY_SPEC["octopus_ready_time"]["entity_id"], direct=True)
+        self.charger_control_set_positional_arg("octopus_charge_limit", CAR_DISCOVERY_ENTITY_SPEC["octopus_charge_limit"]["entity_id"], direct=True)
 
     def _discovery_vehicle(self):
         """
@@ -1253,6 +1405,8 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         """
         Select event
         """
+        if self.car_mapping.blocked():
+            return
         if entity_id.endswith("_target_time"):
             if value in OPTIONS_TIME:
                 hour, minute = map(int, value.split(":"))
@@ -1268,6 +1422,8 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         """
         # Must match the entity published by publish_data() (number.predbat_ohme_target_percent),
         # which is also what ohme_automatic_octopus_intelligent binds octopus_charge_limit to
+        if self.car_mapping.blocked():
+            return
         if entity_id.endswith("_target_percent"):
             if (isinstance(value, float) or isinstance(value, int)) and 0 <= value <= 100:
                 await self.client.async_set_target(target_percent=int(value))
@@ -1291,6 +1447,8 @@ class OhmeAPI(ComponentBase, CarChargerControl):
         """
         Switch event
         """
+        if self.car_mapping.blocked():
+            return
         if await self.charger_control_guest_event(entity_id, service):
             return
         if entity_id.endswith("_max_charge"):
@@ -1345,6 +1503,8 @@ class OhmeApiClient:
 
         # User info
         self.serial = ""
+        self.explicit_car_binding = False
+        self.listed_serials = set()
 
         # Sessions
         self._session = None
@@ -1425,6 +1585,8 @@ class OhmeApiClient:
                 record_api_call("ohme", False, "auth_error")
             else:
                 record_api_call("ohme", False, "server_error")
+            if resp.status in (400, 401, 403, 404, 409, 422, 429):
+                raise OhmeRefusedError(msg)
             raise ApiException(msg)
 
     async def _make_request(
@@ -1787,7 +1949,27 @@ class OhmeApiClient:
         except Exception:
             pass
 
-        device = resp["chargeDevices"][0]
+        devices = resp["chargeDevices"]
+        if not isinstance(devices, list) or any(not isinstance(item, dict) or not item.get("id") for item in devices):
+            raise ApiException("Ohme returned an invalid account charger list")
+        self.listed_serials = {str(item["id"]) for item in devices}
+        if self.explicit_car_binding and len(devices) != 1:
+            self.serial = ""
+            self._charge_session = {}
+            self._next_session = {}
+            self._last_rule = {}
+            return False
+        device = devices[0]
+        if self.explicit_car_binding and self.serial != device["id"]:
+            self._charge_session = {}
+            self._next_session = {}
+            self._last_rule = {}
+            self._advanced_settings = {}
+            self.ct_connected = False
+            self.cap_available = True
+            self.solar_capable = False
+            self.energy = 0
+            self.battery = 0
 
         self._capabilities = device["modelCapabilities"]
         self._configuration = device["optionalSettings"]
@@ -1827,3 +2009,7 @@ class ApiException(Exception): ...
 
 
 class AuthException(ApiException): ...
+
+
+class OhmeRefusedError(ApiException):
+    """The charger API rejected the request before applying it."""

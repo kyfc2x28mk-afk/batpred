@@ -21,6 +21,8 @@ from utils import calc_percent_limit, export_mode_of, export_target_of, export_p
 from const import EXPORT_MODE_FREEZE, EXPORT_MODE_IDLE, MINUTE_WATT, PREDBAT_MODE_OPTIONS, PREDBAT_MODE_MONITOR
 import pytz as _pytz
 
+from car_charger_control import CarChargerControl
+from charger_mapping import ChargerCarMapping, competing_givenergy_ev_controls, configured_charger_car_indices, gateway_controls_givenergy_ev, raise_charger_car_count
 from component_base import ComponentBase, writes
 from bindings import BINDING_SETTINGS, SITE_SETTINGS, SUMMED_SETTINGS, slot_value
 from coordinator import charger_with_stub_car, inverter_record
@@ -392,7 +394,7 @@ def truncate_utf8(text, max_bytes):
     return str(text).encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
 
-class GatewayMQTT(ComponentBase):
+class GatewayMQTT(ComponentBase, CarChargerControl):
     """ESP32 Gateway MQTT component for PredBat.
 
     Static methods handle data transformation (protobuf <-> entities/commands).
@@ -498,6 +500,11 @@ class GatewayMQTT(ComponentBase):
         self.gateway_display_only = parse_display_flag("gateway_display_only", gateway_display_only)
         self.gateway_evc_automatic = bool(gateway_evc_automatic)
         self.gateway_evc_control = bool(gateway_evc_control)
+        self.charger_control_setup("GatewayMQTT", "OCPP charger")
+        self.car_mapping = ChargerCarMapping(self, "gateway_evc_car_index", kwargs.get("gateway_evc_car_index"))
+        self._ev_control_car_index = 0
+        self._ev_mapping_ready = False
+        self._ev_started_cp_id = None
         self.gateway_shared_ct = bool(gateway_shared_ct)
         self.gateway_integrate_power = bool(gateway_integrate_power)
         # Today's import, export and load integrated from power while gateway_integrate_power is on
@@ -792,9 +799,19 @@ class GatewayMQTT(ComponentBase):
         (shared with the other charger components) rebuilds it around now, so a window that straddles
         New Year is anchored correctly whichever side of midnight it is read (#269).
         """
-        planned = self.get_state_wrapper(f"binary_sensor.{self.prefix}_car_charging_slot", attribute="planned") or []
+        if self.gateway_ev_mapping_enabled() and not self._ev_mapping_ready:
+            return self._ev_stop_only()
+        car_index = getattr(self, "_ev_control_car_index", 0)
+        suffix = f"_{car_index}" if car_index else ""
+        planned = self.get_state_wrapper(f"binary_sensor.{self.prefix}_car_charging_slot{suffix}", attribute="planned")
+        if self.gateway_ev_mapping_enabled() and not isinstance(planned, list):
+            self._ev_windows = []
+            return False
         now = datetime.datetime.now(self.local_tz)
-        self._ev_windows = parse_car_plan_windows(planned, now, self.local_tz)
+        self._ev_windows = parse_car_plan_windows(planned or [], now, self.local_tz)
+        if self.gateway_ev_mapping_enabled():
+            self.car_mapping.plan_accepted = True
+        return True
 
     def _should_ev_charge_now(self):
         """Return True if the current local time falls inside any planned charge window."""
@@ -818,7 +835,13 @@ class GatewayMQTT(ComponentBase):
         read_only = getattr(self.base, "set_read_only", None)
         if read_only is None:
             read_only = self.get_arg("set_read_only", False)
-        return bool(read_only)
+        return bool(read_only) or (self.gateway_ev_mapping_enabled() and self.car_mapping.blocked())
+
+    def _ev_stop_only(self):
+        """During planning, enforce only a previous plan's end on this still-bound charger."""
+        return (
+            self.gateway_ev_mapping_enabled() and self.car_mapping.plan_accepted and (getattr(self.base, "prediction_started", False) or not self.base.plan_valid) and self._ev_started_cp_id is not None and self._ev_started_cp_id == self._ev_control_cp_id
+        )
 
     @writes
     async def _apply_ev_charging_state(self):
@@ -843,6 +866,14 @@ class GatewayMQTT(ComponentBase):
         hub has reported EV chargers at least once, a warning is logged once per window state. Only the charger
         _register_ev_car() registered as car 1 is controlled, so the plan being enforced is that charger's own.
         """
+        if competing_givenergy_ev_controls(self.base):
+            if not getattr(self, "_ev_transport_conflict_warned", False):
+                self.log("Warn: GatewayMQTT: EV control suspended while both GivEnergy Cloud and Gateway EV control are configured. Enable only one.")
+                self._ev_transport_conflict_warned = True
+            return
+        self._ev_transport_conflict_warned = False
+        if self.gateway_ev_mapping_enabled() and not (self._ev_mapping_ready or self._ev_stop_only()):
+            return
         if self._ev_control_read_only():
             # Resume with a fresh retry budget when read only ends.
             self._ev_desired = None
@@ -863,7 +894,7 @@ class GatewayMQTT(ComponentBase):
                 self.log(f"Warn: GatewayMQTT: EVC control cannot see charger '{cp_id}' (offline, or no EV telemetry in the last {_TELEMETRY_STALE_THRESHOLD}s) - not starting or stopping it")
                 self._ev_unknown_warned = True
             return
-        if should_charge and not ev.session_active and ev.status not in _EV_START_BLOCKED_STATUSES:
+        if should_charge and not self._ev_stop_only() and self._ev_can_start(ev):
             direction = "start"
         elif not should_charge and ev.session_active:
             direction = "stop"
@@ -893,8 +924,35 @@ class GatewayMQTT(ComponentBase):
             self.log(f"Info: GatewayMQTT: EVC stop charging for '{cp_id}' (attempt {attempts + 1})")
             sent = await self._send_ev_command(cp_id, {"action": "RemoteStopTransaction"})
         if sent:
+            if direction == "start" and self.gateway_ev_mapping_enabled():
+                self._ev_started_cp_id = cp_id
             self._ev_attempts[direction] += 1
             self._ev_last_attempt = self.monotonic()
+
+    def _ev_can_start(self, ev):
+        """Require a fresh idle charger that has not been paused by the car or the charger."""
+        explicit_pause = self.gateway_ev_mapping_enabled() and ev.status in ("SuspendedEV", "SuspendedEVSE")
+        return not ev.session_active and ev.status not in _EV_START_BLOCKED_STATUSES and not explicit_pause
+
+    async def _cloud_ev_reserved(self):
+        """Keep Gateway off a Cloud stop, including before Cloud loads or when the account has been removed."""
+        cloud = self.base.components.get_component("gecloud")
+        if cloud is None:
+            # There is no live owner to ask. Read only when about to publish, never on idle polls.
+            try:
+                saved = await self.storage.load("gecloud", "evc_control_state")
+            except Exception:
+                return True
+            if saved is not None:
+                if not isinstance(saved, dict) or not isinstance(saved.get("held", {}), dict):
+                    return True
+                if saved.get("pending_stops") or saved.get("force_holds") or any(charge is not True for charge in saved.get("held", {}).values()):
+                    return True
+            # A Cloud component may have appeared during the read.
+            cloud = self.base.components.get_component("gecloud")
+        if cloud is None:
+            return False
+        return cloud.charger_control_active or not cloud.charger_control_loaded or cloud.charger_control_save_pending or bool(cloud.charger_control_pending_stops or cloud.charger_control_force_holds) or False in cloud.charger_control_state.values()
 
     @writes
     async def _send_ev_command(self, charge_point_id, command):
@@ -913,8 +971,32 @@ class GatewayMQTT(ComponentBase):
             True when the command was published, False when it could not be (not connected,
             read-only mode, display mode, or the publish failed).
         """
-        if self._ev_control_read_only():
+        if self.gateway_display_only or self._ev_control_read_only() or competing_givenergy_ev_controls(self.base):
             return False
+        if await self._cloud_ev_reserved():
+            if not getattr(self, "_ev_cloud_reserved_warned", False):
+                self.log("Warn: GatewayMQTT: EV control suspended until Cloud ownership is clear. Disable Gateway EV control and check Cloud hand-back and storage.")
+                self._ev_cloud_reserved_warned = True
+            return False
+        self._ev_cloud_reserved_warned = False
+        # Both an awaited storage read and the previous profile publish can outlive permission.
+        if not self.gateway_evc_control or not self.gateway_evc_automatic or not gateway_controls_givenergy_ev(self.base) or competing_givenergy_ev_controls(self.base) or self._ev_control_read_only():
+            return False
+        if self.gateway_ev_mapping_enabled():
+            if self._last_ev_status is None:
+                return False
+            # Preparing the charging profile awaits MQTT before the start is published.
+            # A new discovery message can invalidate the binding between those writes.
+            self.configure_mapped_ev_car(self._last_ev_status)
+            ev = self._ev_charger_status(charge_point_id)
+            action = command["action"]
+            ready = self._ev_mapping_ready or (action == "RemoteStopTransaction" and self._ev_stop_only())
+            if not ready or self._ev_control_cp_id != charge_point_id or ev is None:
+                return False
+            if action in ("SetChargingProfile", "RemoteStartTransaction") and (not self._should_ev_charge_now() or not self._ev_can_start(ev)):
+                return False
+            if action == "RemoteStopTransaction" and (self._should_ev_charge_now() or not ev.session_active):
+                return False
         if self.gateway_display_only or not (self._mqtt_client and self._mqtt_connected):
             self.log(f"Warn: GatewayMQTT: Not connected — cannot send EV command {command.get('action')} for '{charge_point_id}'")
             return False
@@ -1033,9 +1115,12 @@ class GatewayMQTT(ComponentBase):
                 await self.publish_plan(plan_entries, tz)
 
             # EVC minute-level control: refresh windows from HA plan, then start/stop if needed
+            if self.gateway_ev_mapping_enabled() and self._last_ev_status is not None:
+                self.configure_mapped_ev_car(self._last_ev_status)
             if self.gateway_evc_control and self._auto_configured:
-                self._refresh_ev_windows()
-                await self._apply_ev_charging_state()
+                observed = self._refresh_ev_windows()
+                if observed or not self.gateway_ev_mapping_enabled():
+                    await self._apply_ev_charging_state()
 
             # Tell the gateway the current read-only state (once on startup, then on every change)
             await self._check_read_only_state()
@@ -2889,6 +2974,55 @@ class GatewayMQTT(ComponentBase):
             self._log_check_once("GatewayMQTT: discovery configuration matches the previous automatic configuration{}".format(" apart from {} known difference(s)".format(len(set(known))) if known else ""))
         return warnings
 
+    def gateway_ev_mapping_enabled(self):
+        """Whether explicit OCPP charge-point selection is configured."""
+        mapping = getattr(self, "car_mapping", None)
+        return mapping is not None and mapping.enabled
+
+    def charger_control_assignments(self):
+        """Expose this Gateway's car assignment for conflict checks by other integrations."""
+        if self.gateway_ev_mapping_enabled():
+            return self.car_mapping.assignments
+        cp_id = getattr(self, "_ev_control_cp_id", None)
+        if cp_id and 0 not in configured_charger_car_indices(self.base):
+            return [(0, cp_id, self._ev_charger_status(cp_id))]
+        return []
+
+    def explicit_car_sensors(self, key, ev):
+        """The Gateway's EV telemetry, identified by the OCPP charge-point ID."""
+        prefix = f"{self.prefix}_gateway_{self._ev_suffix(ev, multi=False)}"
+        return {
+            "car_charging_planned": f"binary_sensor.{prefix}_connected",
+            "car_charging_plugged": f"binary_sensor.{prefix}_plugged",
+            "car_charging_now": f"binary_sensor.{prefix}_charging",
+            "car_charging_energy": f"sensor.{prefix}_session_energy",
+            "car_charging_power": f"sensor.{prefix}_power",
+        }
+
+    def configure_mapped_ev_car(self, status):
+        """Bind one charge point to its chosen car and wait for that car's new plan."""
+        requested = self.car_mapping.value
+        multiple = isinstance(requested, dict) and len(requested) > 1
+        evs = [ev for ev in status.ev_chargers if ev.charge_point_id]
+        suffixes = [self._ev_suffix(ev, multi=False) for ev in evs]
+        unique = len(suffixes) == len(set(suffixes))
+        devices = [(ev.charge_point_id, ev.charge_point_id, ev) for ev in evs] if unique else []
+        supplier_pairing = isinstance(requested, dict) and any(isinstance(value, dict) for value in requested.values())
+        automatic = self.gateway_evc_automatic and not (multiple or supplier_pairing)
+        requirement = "gateway_evc_automatic and a single independent charge point"
+        self._ev_mapping_ready = self.car_mapping.configure(self.now_utc_exact, requirement, automatic, devices, {ev.charge_point_id for ev in evs}, self.explicit_car_sensors)
+        if not self.car_mapping.assignments:
+            self._ev_control_cp_id = self._ev_started_cp_id = None
+            return
+        car_index, cp_id, ev = self.car_mapping.assignments[0]
+        if (car_index, cp_id) != (self._ev_control_car_index, self._ev_control_cp_id):
+            self._ev_control_car_index = car_index
+            self._ev_control_cp_id = cp_id
+            self._ev_started_cp_id = None
+            self._ev_desired = None
+            suffix = f"_{car_index}" if car_index else ""
+            self.base.expose_config(f"car_charging_rate{suffix}", self._ev_charge_rate_kw(ev))
+
     def _register_ev_car(self, status):
         """Register a connected OCPP EV charger as a PredBat car.
 
@@ -2901,8 +3035,16 @@ class GatewayMQTT(ComponentBase):
         Args:
             status: A decoded GatewayStatus protobuf message.
         """
+        if self.gateway_ev_mapping_enabled():
+            self.configure_mapped_ev_car(status)
+            return
         if not self.gateway_evc_automatic:
             return
+        reserved = configured_charger_car_indices(self.base)
+        if 0 in reserved:
+            self._ev_control_cp_id = None
+            return
+        bind = self.charger_control_set_positional_arg if reserved else self.set_arg
 
         # Prefer a connected charger. Gateway firmware now reports known-but-offline
         # chargers with connected=false (previously it omitted them entirely), so
@@ -2918,25 +3060,28 @@ class GatewayMQTT(ComponentBase):
         # gateway_evc_control drives this charger and no other, so it enforces the plan made for it
         self._ev_control_cp_id = ev.charge_point_id or None
         pfx = f"{self.prefix}_gateway_{self._ev_suffix(ev, multi=False)}"
-        self.set_arg("num_cars", 1)
+        if reserved:
+            raise_charger_car_count(self, 1)
+        else:
+            self.set_arg("num_cars", 1)
         # Entity-reference args (resolved by get_arg indirect lookup at fetch time).
         # Battery size and target limit are deliberately left to the existing
         # car_charging_battery_size / car_charging_limit settings — the charger cannot
         # report them, so overwriting them here would only swap one default for another.
         # "Planned" derives from the connected binary sensor and "now" from the charging sensor (the car
         # drawing power); many OCPP cars do not report SoC, so the manual-SoC path tracks it from the session energy.
-        self.set_arg("car_charging_planned", [f"binary_sensor.{pfx}_connected"])
+        bind("car_charging_planned", [f"binary_sensor.{pfx}_connected"])
         # The cable alone, for the manual SoC's reset on unplug - unavailable while the charger is offline, not "no"
-        self.set_arg("car_charging_plugged", [f"binary_sensor.{pfx}_plugged"])
+        bind("car_charging_plugged", [f"binary_sensor.{pfx}_plugged"])
         # Holds the battery for the car while it draws power; it never adds a charging slot, so it cannot
         # keep a session going through gateway_evc_control's window start/stop
-        self.set_arg("car_charging_now", [f"binary_sensor.{pfx}_charging"])
+        bind("car_charging_now", [f"binary_sensor.{pfx}_charging"])
         # No car_charging_soc: a charger rarely knows the car's SoC, and when it does only during a session, so
         # sensor.{pfx}_soc is mostly an estimate from the session energy that starts from 0% every session. With the
         # energy and plugged-in sensors the car is tracked as a manual SoC car instead, which the user can set to its real level
-        self.set_arg("car_charging_energy", f"sensor.{pfx}_session_energy")
+        bind("car_charging_energy", f"sensor.{pfx}_session_energy")
         # Live charge power - display only, for the web power flow diagram
-        self.set_arg("car_charging_power", f"sensor.{pfx}_power")
+        bind("car_charging_power", f"sensor.{pfx}_power")
         # car_charging_rate is a UI config item (input_number), so update it via
         # expose_config. get_arg() consults HA/UI config before args, so set_arg() would
         # be ignored (and indirect entity resolution would never run).

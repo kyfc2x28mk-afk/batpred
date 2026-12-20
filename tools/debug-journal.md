@@ -391,6 +391,8 @@ Grep for the named symbol rather than trusting a line number.
 
 ### Discovery catalogue (coordinator.py)
 
+- For `contested_car_slots`, check the effective `octopus_intelligent_slot` and `car_charging_planned` entries alongside the validated charger assignments. Reports can stay unchanged across a rebind. Read `car_mapping.assignments` directly because calling `select()` during discovery would change the controller's candidate cars.
+
 - Reporters' containers are type-checked, not coerced: `info`/`hardware_ids` strings only, `ratings` numbers or bools, `capabilities` booleans, `entities` descriptors, `coverage` measures/tokens, `functions`/`flags`/`effects` vocabulary tokens — boolean-style facts belong in `flags` (grep `CONTAINER_SPEC`).
 - Symptom: `Coordinator: <component> <container>.<key> value does not fit the container's type - dropped`; an emptied container silently disappears, so the warn is the only signal (GH#5849).
 - The round-trip test covers only the branches it builds; a reporter with a stub or fallback branch needs one per branch (GH#5849).

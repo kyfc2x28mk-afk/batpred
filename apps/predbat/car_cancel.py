@@ -62,7 +62,7 @@ def cancellable_slots(car_slots_model, now_slot_counts, cancellable_cars, held_u
         first = now_slot_counts[car_n] if car_n < len(now_slot_counts) else 0
         hold_end = held_until.get(car_n)
         for index, slot in enumerate(car_slots):
-            if index < first or dp2(slot.get("kwh", 0)) <= 0 or slot["end"] <= minutes_now:
+            if index < first or slot.get("forecast_only") or dp2(slot.get("kwh", 0)) <= 0 or slot["end"] <= minutes_now:
                 continue
             forced = hold_end is not None and slot["end"] <= hold_end
             if not forced and car_n not in cancellable_cars:

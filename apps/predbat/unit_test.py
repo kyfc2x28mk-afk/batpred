@@ -175,6 +175,7 @@ from tests.test_saving_session import (
 from tests.test_secrets import run_secrets_tests
 from tests.test_env_config import run_env_config_tests
 from tests.test_ge_cloud import test_ge_cloud
+from tests.test_charger_mapping_safety import test_charger_mapping_safety
 from tests.test_teslemetry import test_teslemetry
 from tests.test_teslemetry_sim import run_teslemetry_sim_tests
 from tests.test_teslemetry_soc_estimate import run_teslemetry_soc_estimate_tests
@@ -452,6 +453,13 @@ from tests.test_givtcp_rest import run_givtcp_rest_tests
 from tests.test_myenergi import test_myenergi
 from tests.test_wallbox import test_wallbox
 from tests.test_hypervolt import test_hypervolt
+from tests.test_hypervolt_authority import run_hypervolt_authority_tests
+from tests.test_hypervolt_files import run_hypervolt_file_tests
+from tests.test_hypervolt_integrity import run_hypervolt_integrity_tests
+from tests.test_hypervolt_outage import run_hypervolt_outage_tests
+from tests.test_hypervolt_recovery import run_hypervolt_recovery_tests
+from tests.test_charger_plan_authority import run_charger_plan_authority_tests
+from tests.test_dispatch_evidence import run_dispatch_evidence_tests
 from tests.test_car_charger_control import run_car_charger_control_tests
 from tests.test_car_cancel import run_car_cancel_tests
 from tests.test_component_base import test_component_base_all
@@ -1121,6 +1129,7 @@ def main():
         ("utils_nested_yaml", run_update_nested_yaml_tests, "update_nested_yaml_value dot-path writer tests (#4768)", False),
         # GE Cloud unit tests
         ("ge_cloud", test_ge_cloud, "GE Cloud comprehensive tests (API, devices, EVC, inverter ops, events, publishing, config, downloads, cache)", False),
+        ("charger_mapping_safety", test_charger_mapping_safety, "Charger mapping safety, ownership and production polling", False),
         ("teslemetry", test_teslemetry, "Teslemetry Tesla Powerwall component tests (data path, control, tariff)", False),
         ("teslemetry_sim", run_teslemetry_sim_tests, "Teslemetry simulated Powerwall: execute to device over a freeze charge (GH#6046)", False),
         ("teslemetry_soc_estimate", run_teslemetry_soc_estimate_tests, "Teslemetry SoC estimated between Tesla's ~5 minute percentage_charged updates", False),
@@ -1198,6 +1207,13 @@ def main():
         ("myenergi", test_myenergi, "myenergi Zappi and Eddi comprehensive tests (normalisation, transports, publishing, auto-config, controls)", False),
         ("wallbox", test_wallbox, "Wallbox EV charger tests (transport, normalisation, publishing, auto-config, controls, plan-led charging)", False),
         ("hypervolt", test_hypervolt, "Hypervolt EV charger tests (auth, sockets, state, publishing, auto-config, controls, plan-led charging)", False),
+        ("dispatch_evidence", run_dispatch_evidence_tests, "Unexpired demand and fresh Intelligent dispatch evidence during supplier failure", False),
+        ("charger_plan_authority", run_charger_plan_authority_tests, "Mapped charger starts use the accepted plan after a failed HA write", False),
+        ("hypervolt_files", run_hypervolt_file_tests, "Ownership metadata, interrupted persistence and legacy records", False),
+        ("hypervolt_integrity", run_hypervolt_integrity_tests, "Hypervolt ownership across a failed read and two real tariff plans", False),
+        ("hypervolt_outage", run_hypervolt_outage_tests, "Ownership retries, rediscovery, provider changes and protective command boundaries", False),
+        ("hypervolt_recovery", run_hypervolt_recovery_tests, "Ownership reconciliation, unverified hand-back, commissioning and independent recovery", False),
+        ("hypervolt_authority", run_hypervolt_authority_tests, "Manual pause, rediscovery and transport permissions through restart", False),
         # ComponentBase lifecycle tests
         ("component_base", test_component_base_all, "ComponentBase tests (all)", False),
         ("components", test_components_all, "Components registry tests (all)", False),

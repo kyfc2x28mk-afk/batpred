@@ -344,6 +344,9 @@ class Output:
             cancelled_slots = []
             live_slots = []
             for window in self.car_charging_slots[car_n]:
+                if window.get("forecast_only"):
+                    # A supplier outage leaves load to protect, but nothing to tell a charger to start.
+                    continue
                 if (window["start"], window["end"]) in cancelled_windows:
                     cancelled_for_export.append({"start": self.time_abs_str(window.get("start_orig", window["start"])), "end": self.time_abs_str(window["end"])})
                     cancelled_slots.append(window)

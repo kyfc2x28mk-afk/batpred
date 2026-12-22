@@ -609,7 +609,7 @@ def test_component_registration():
     assert entry["phase"] == 1 and entry["can_restart"] is True
     assert entry["args"]["username"]["required"] is True and entry["args"]["username"]["secret"] is True
     assert entry["args"]["password"]["required"] is True and entry["args"]["password"]["secret"] is True
-    assert {spec["config"] for spec in entry["args"].values()} == {"wallbox_username", "wallbox_password", "wallbox_automatic", "wallbox_control", "wallbox_poll_seconds"}
+    assert {spec["config"] for spec in entry["args"].values()} == {"wallbox_username", "wallbox_password", "wallbox_automatic", "wallbox_control", "wallbox_poll_seconds", "wallbox_car_index"}
     parameters = inspect.signature(WallboxAPI.initialize).parameters
     for arg_name, spec in entry["args"].items():
         assert arg_name in parameters, "initialize() has no parameter '{}'".format(arg_name)
@@ -1113,6 +1113,136 @@ def test_control_is_per_car():
     assert component.transport.calls == [("resume", 101), ("pause", 202)]
     print("  ✓ Each charger follows its own car's plan")
 
+
+def test_wallbox_explicit_hardware_ids_follow_their_own_plans():
+    """An absent charger reserves its own car without moving another charger into it."""
+    statuses = {101: _status(status_id=178, power=0), 202: _status(status_id=193)}
+    component = _control_component({0: PLAN_OUTSIDE, 1: PLAN_INSIDE, 3: PLAN_OUTSIDE}, statuses, wallbox_car_index={"101": 1, "202": 3})
+    component.base.args["car_charging_energy"] = "sensor.hypervolt_energy"
+    component.base.args_from_apps_yaml = {"hypervolt_car_index": 0, "wallbox_car_index": {"101": 1, "202": 3}}
+    run_async(component.control_tick(CONTROL_NOW))
+    assert component.transport.calls == []
+    assert component.base.args["num_cars"] == 4
+    assert component.base.args["car_charging_energy"] == ["sensor.hypervolt_energy", "sensor.predbat_wallbox_101_session_energy", None, "sensor.predbat_wallbox_202_session_energy"]
+    assert component.charger_control_plan_indices() == [1, 3]
+    now = CONTROL_NOW + datetime.timedelta(minutes=2)
+    component.base.plan_valid = True
+    component.base.plan_last_updated = now
+    run_async(component.control_tick(now))
+    assert component.transport.calls == [("pause", 202)]
+    assert _held_stops(component) == {"202"}
+
+    component.transport.statuses.pop(202)
+    _load_chargers(component)
+    run_async(component.control_tick(now))
+    assert component.charger_control_plan_indices() == [1]
+    assert component.base.args["car_charging_energy"][3] is None
+    assert component.transport.calls == []
+    assert "202" in _held_stops(component)
+
+
+def test_mixed_wallbox_and_hypervolt_assignments_keep_the_edf_car():
+    """Two actual integration objects share the planner inputs and only command their own charger."""
+    from hypervolt import HypervoltAPI
+    from tests.test_hypervolt import V3_ID, _StubTransport as HypervoltStub, _charger as hypervolt_charger, _Storage as HypervoltStorage
+
+    wallbox = _control_component({0: PLAN_INSIDE, 1: PLAN_OUTSIDE, 3: PLAN_OUTSIDE}, wallbox_car_index=3)
+    base = wallbox.base
+    base.charger_binding_version = base.planned_charger_binding_version = 0
+    base.args_from_apps_yaml = {"hypervolt_car_index": 1, "wallbox_car_index": 3}
+    base.args["octopus_intelligent_slot"] = ["binary_sensor.edf_car_dispatch"]
+    base.args["car_charging_energy"] = "sensor.first_energy"
+    hypervolt = HypervoltAPI(base, username="user@example.com", password="secret", hypervolt_car_index=1, hypervolt_control=True)
+    hypervolt.local_tz = CONTROL_TZ
+    charger = hypervolt_charger(release_state="default", pilot_status="C")
+    base.components = _Components(HypervoltStorage())
+    hypervolt.transport = HypervoltStub([charger])
+    hypervolt.update_car_order([V3_ID])
+    run_async(hypervolt.load_control_state())
+    hypervolt.enable_control()
+
+    run_async(hypervolt.control_tick(CONTROL_NOW))
+    run_async(wallbox.control_tick(CONTROL_NOW))
+    assert base.args["car_charging_energy"] == [
+        "sensor.first_energy",
+        f"sensor.predbat_hypervolt_{V3_ID}_session_energy",
+        None,
+        "sensor.predbat_wallbox_101_session_energy",
+    ]
+    assert base.args["octopus_intelligent_slot"] == ["binary_sensor.edf_car_dispatch"]
+    assert wallbox.transport.calls == []
+    assert hypervolt.transport.calls == []
+    now = CONTROL_NOW + datetime.timedelta(minutes=2)
+    base.plan_valid = True
+    # Simulate a calculation that read Hypervolt before Wallbox joined.
+    assert (hypervolt.car_mapping.version, wallbox.car_mapping.version) == (1, 2)
+    base.planned_charger_binding_version = 1
+    base.plan_last_updated = CONTROL_NOW
+    run_async(hypervolt.control_tick(now))
+    run_async(wallbox.control_tick(now))
+    assert not wallbox.transport.calls
+    assert hypervolt.transport.calls == [("request", V3_ID, "sync.apply", {"release": True})]
+    charger.release_state = "released"
+    base.planned_charger_binding_version = 2
+    run_async(hypervolt.control_tick(now))
+    run_async(wallbox.control_tick(now))
+    assert wallbox.transport.calls == [("pause", 101)]
+    assert hypervolt.transport.calls == [("request", V3_ID, "sync.apply", {"release": True})]
+    charger.release_state = "released"
+    hypervolt.transport.calls.clear()
+    base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_1", "off", {"planned": PLAN_INSIDE})
+    run_async(hypervolt.control_tick(now))
+    assert hypervolt.transport.calls == [("request", V3_ID, "sync.apply", {"release": False})]
+
+
+def test_wallbox_explicit_conflict_hands_back_only_a_predbat_pause():
+    """A duplicate configured car index retires a Predbat pause without resuming a manual pause."""
+    component = _control_component({1: PLAN_OUTSIDE}, wallbox_car_index={"101": 1})
+    component.base.args_from_apps_yaml = {"wallbox_car_index": {"101": 1}}
+    run_async(component.control_tick(CONTROL_NOW))
+    now = CONTROL_NOW + datetime.timedelta(minutes=2)
+    component.base.plan_valid = True
+    component.base.plan_last_updated = now
+    run_async(component.control_tick(now))
+    assert component.transport.calls == [("pause", 101)]
+    assert _held_stops(component) == {"101"}
+
+    component.transport.statuses[101] = _status(status_id=178, power=0)
+    _load_chargers(component)
+    component.base.args_from_apps_yaml["hypervolt_car_index"] = 1
+    run_async(component.control_tick(now))
+    assert component.charger_control_plan_indices() == []
+    assert component.transport.calls == [("resume", 101), ("resume_schedule", 101)]
+    assert _held_stops(component) == set()
+    assert _logged(component, "another explicit charger mapping")
+
+    manual = _control_component({1: PLAN_INSIDE}, {101: _status(status_id=178, power=0)}, wallbox_car_index=1)
+    manual.base.args_from_apps_yaml = {"wallbox_car_index": 1, "hypervolt_car_index": 1}
+    run_async(manual.control_tick(now))
+    assert manual.transport.calls == []
+
+
+def test_wallbox_keeps_its_restored_pause_in_read_only():
+    """Only hand back an explicit pause after read-only ends and control is off."""
+    storage = _Storage()
+    component = _control_component({1: PLAN_OUTSIDE}, storage=storage, wallbox_car_index=1)
+    run_async(component.control_tick(CONTROL_NOW))
+    now = CONTROL_NOW + datetime.timedelta(minutes=2)
+    component.base.plan_valid = True
+    component.base.plan_last_updated = now
+    run_async(component.control_tick(now))
+    assert component.transport.calls == [("pause", 101)]
+
+    restarted = _control_component({1: PLAN_OUTSIDE}, {101: _status(status_id=178, power=0)}, storage=storage, wallbox_car_index=1)
+    restarted.base.args["set_read_only"] = True
+    run_async(restarted.control_tick(now))
+    assert restarted.charger_control_plan_indices() == [1]
+    assert restarted.transport.calls == [] and _held_stops(restarted) == {"101"}
+    restarted.base.args["set_read_only"] = False
+    restarted.charger_control_enabled = False
+    run_async(restarted.control_tick(now))
+    assert restarted.transport.calls == [("resume", 101), ("resume_schedule", 101)]
+    assert _held_stops(restarted) == set()
 
 def test_control_skips_a_charger_with_no_plan():
     """A charger whose car has no slot sensor is left alone, not paused as if outside a window."""
@@ -1927,7 +2057,7 @@ FORCE_END_MINUTES = 60
 
 def _force_component(statuses=None, storage=None, cancelled=None, enabled=True, **overrides):
     """A component with Predbat-led control off, car 0's slot cancelled for an export, and the switch on unless enabled is False."""
-    component = _control_component({}, statuses, storage=storage, wallbox_control=False, **overrides)
+    component = _control_component({}, statuses, storage=storage if storage is not None else _Storage(), wallbox_control=False, **overrides)
     if enabled:
         component.base.args["car_charging_cancel_for_export"] = True
     component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot", "off", {"planned": [], "cancelled_for_export": FORCE_WINDOW if cancelled is None else cancelled})
@@ -1946,6 +2076,28 @@ def _force_tick(component, minutes, status=None):
 def _writes(calls):
     """The calls that change something - every one but the reads."""
     return [call for call in calls if call[0] not in ("get_status", "get_ocpp_configuration", "list_chargers")]
+
+
+def test_wallbox_explicit_export_hold_hands_ocpp_back_on_conflict():
+    """An export hold uses the mapped car and restores OCPP if that assignment is suspended."""
+    component = _force_component({101: _status(status_id=193, mode="ocpp")}, wallbox_car_index=3)
+    component.base.args_from_apps_yaml = {"wallbox_car_index": 3}
+    component.base.set_state_wrapper("binary_sensor.predbat_car_charging_slot_3", "off", {"planned": [], "cancelled_for_export": FORCE_WINDOW})
+    assert _force_tick(component, 0) == []
+    component.base.plan_valid = True
+    component.base.plan_last_updated = CONTROL_NOW + datetime.timedelta(minutes=1)
+    assert _force_tick(component, 1) == []
+    assert component.charger_control_force_holds["101"]["car"] == 3
+    assert _writes(_force_tick(component, 2)) == [("set_ocpp_mode", 101, False)]
+    assert _force_tick(component, 3, _status(status_id=182, power=0, mode="wallbox")) == []
+
+    component.base.args_from_apps_yaml["hypervolt_car_index"] = 3
+    calls = _force_tick(component, 4)
+    assert _writes(calls) == [("set_ocpp_mode", 101, True)]
+    assert component.charger_control_plan_indices() == []
+    component.transport.ocpp[101]["connectionStatus"] = WALLBOX_OCPP_CONNECTED
+    assert _writes(_force_tick(component, 5, _status(status_id=182, power=0, mode="ocpp"))) == []
+    assert component.charger_control_force_holds == {}
 
 
 def test_wallbox_force_hold_turns_ocpp_off_then_pauses():
@@ -2442,6 +2594,10 @@ def test_wallbox(my_predbat=None):
     test_control_leaves_other_states_alone()
     test_control_warns_once_about_a_locked_charger()
     test_control_is_per_car()
+    test_wallbox_explicit_hardware_ids_follow_their_own_plans()
+    test_wallbox_explicit_conflict_hands_back_only_a_predbat_pause()
+    test_wallbox_keeps_its_restored_pause_in_read_only()
+    test_mixed_wallbox_and_hypervolt_assignments_keep_the_edf_car()
     test_control_skips_a_charger_with_no_plan()
     test_control_skips_a_stale_charger()
     test_control_forgets_an_unplugged_charger()
@@ -2496,6 +2652,7 @@ def test_wallbox(my_predbat=None):
     test_schedule_restoration_is_retried_after_a_failure()
     test_plugged_state()
     test_wallbox_force_hold_turns_ocpp_off_then_pauses()
+    test_wallbox_explicit_export_hold_hands_ocpp_back_on_conflict()
     test_wallbox_force_hold_refused_pause_is_retried()
     test_wallbox_force_hold_hands_back_by_ocpp_only()
     test_wallbox_force_hold_leaves_a_user_ocpp_off_alone()

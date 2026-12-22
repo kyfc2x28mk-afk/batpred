@@ -34,6 +34,9 @@ from coordinator import Coordinator, inverter_definition
 from storage import StorageLocalFiles
 
 
+from charger_mapping import ChargerCarMapping
+
+
 class MockGECloudDirect(GECloudDirect):
     """Mock GECloudDirect class for testing without ComponentBase dependencies"""
 
@@ -106,6 +109,7 @@ class MockGECloudDirect(GECloudDirect):
         self.meter_new = {}
         self.evc_status_polled_at = {}
         self.evc_command_at = {}
+        self.evc_release_retry = {}
         self.rate_limit_until = None
         self.rate_limit_seconds = 0
         self.rate_limit_since = None
@@ -178,6 +182,7 @@ class MockGECloudDirect(GECloudDirect):
                 self.components = None
 
         self.base = MockBase()
+        self.car_mapping = ChargerCarMapping(self, "ge_cloud_evc_car_index", None)
 
     @property
     def now_utc_exact(self):
@@ -508,6 +513,12 @@ def test_ge_cloud(my_predbat=None):
         ("publish_evc_device", _test_publish_evc_device, "Publish EVC device status"),
         ("automatic_config_evc", _test_async_automatic_config_evc, "Automatic config for EV chargers"),
         ("evc_control", _test_evc_control, "EV charger control from the car plan"),
+        ("explicit_evc_car_index", _test_explicit_evc_car_index, "Explicit serial mapping and safe hand-back for GivEnergy EV chargers"),
+        (
+            "cloud_run_mapping",
+            _test_cloud_run_mapping,
+            "Production polling follows the explicitly mapped hardware",
+        ),
         ("givenergy_model_is_hybrid", _test_givenergy_model_is_hybrid, "GivEnergy model name to hybrid"),
         ("hybrid_detection", _test_hybrid_detection, "Records report hybrid from the model; no inverter_hybrid write"),
         ("enable_defaults", _test_enable_default_options, "Enable default options"),
@@ -1932,9 +1943,9 @@ def _test_evc_stop_no_status_read(my_predbat):
             reads.append(uuid)
             return {"serial_number": "EVC1", "status": "Available"}
 
-        async def send(uuid, command, params):
+        async def send(uuid, command, params, **kwargs):
             sent.append(command)
-            return {}
+            return {"success": True}
 
         ge_cloud.async_get_evc_device = get_evc_device
         ge_cloud.async_send_evc_command = send
@@ -10767,12 +10778,101 @@ def _evc_control_component(commands, num_cars=1):
     ge.evc_control_enable()
     ge.base.num_cars = num_cars
 
-    async def mock_send(uuid, command, params):
+    async def mock_send(uuid, command, params, **kwargs):
         commands.append((uuid, command))
         return {"success": True}
 
     ge.async_send_evc_command = mock_send
     return ge
+
+
+def _test_cloud_run_mapping(my_predbat):
+    """Drive the published Car 1 plan from Cloud's normal discovery and poll loop."""
+
+    async def test():
+        """Poll the configured integration, leaving discovery, wiring and plan dispatch enabled."""
+        now = datetime(2026, 12, 12, 2, tzinfo=timezone.utc)
+        window = {"start": "12-12 02:00:00", "end": "12-12 02:05:00"}
+        component, _, _ = _make_rediscovery_ge_cloud(_gec_devices(), evc_devices=[{"uuid": "evc-1"}])
+        GECloudDirect.initialize(component, False, "key", True, automatic_evc=True, evc_direct=True, evc_control=True, ge_cloud_evc_car_index=1)
+        component.base.args_from_apps_yaml = {"ge_cloud_evc_car_index": 1}
+        component.base.num_cars = component.config_args["num_cars"] = 2
+        component.entity_attributes = {"binary_sensor.predbat_car_charging_slot_1": {"planned": [window]}}
+        component.async_send_evc_command = AsyncMock(return_value={"success": True})
+        component.async_get_evc_device = AsyncMock(return_value={"uuid": "evc-1", "serial_number": "evc-1-sn", "status": "Preparing"})
+        component._now_utc_exact = now - timedelta(minutes=5)
+        assert await component.run(0, True)
+        component._now_utc_exact = now
+        component.base.plan_valid = True
+        component.base.plan_last_updated = now
+        assert await component.run(300, False)
+        assert component.charger_control_plan_indices() == [1]
+        assert component.config_args["car_charging_planned"] == [None, "binary_sensor.predbat_gecloud_evc-1-sn_evc_car_connected"]
+        assert [entry.args[:2] for entry in component.async_send_evc_command.await_args_list] == [("evc-1", EVC_COMMAND_START)]
+        return 0
+
+    return run_async(test())
+
+
+def _test_explicit_evc_car_index(my_predbat):
+    """The hardware serial maps to the plan and hand-back only releases a Predbat-owned stop."""
+
+    async def test():
+        commands = []
+        ge = _evc_control_component(commands)
+        ge.component_name = "gecloud"
+        requested = {"EVC200": 1, "EVC100": 3}
+        ge.car_mapping = ChargerCarMapping(ge, "ge_cloud_evc_car_index", requested)
+        ge.base.args_from_apps_yaml = {"ge_cloud_evc_car_index": requested}
+        ge.evc_device_list = ["evc-001", "evc-002"]
+        ge.evc_device = {
+            "evc-001": {"serial_number": "EVC100", "status": "charging"},
+            "evc-002": {"serial_number": "EVC200", "status": "preparing"},
+        }
+        ge.config_args["car_charging_energy"] = "sensor.other_car_energy"
+        ge.entity_attributes = {
+            EVC_PLAN_SENSOR_CAR_1: {"planned": [{"start": "08-22 23:00:00", "end": "08-23 05:00:00"}]},
+            "binary_sensor.predbat_car_charging_slot_3": {"planned": []},
+        }
+        now = ge.local_tz.localize(datetime(2026, 8, 22, 23, 30))
+        await ge.mapped_evc_tick(now)
+        assert ge.charger_control_plan_indices() == [1, 3]
+        assert ge.config_args["car_charging_energy"] == [
+            "sensor.other_car_energy",
+            "sensor.predbat_gecloud_evc200_evc_energy_active_import_register",
+            None,
+            "sensor.predbat_gecloud_evc100_evc_energy_active_import_register",
+        ]
+        assert commands == []
+
+        ge.base.plan_valid = True
+        ge.base.plan_last_updated = now + timedelta(minutes=1)
+        now += timedelta(minutes=1)
+        ge._now_utc_exact = now
+        # A manually stopped charger should neither be stopped again nor be recorded as Predbat-owned.
+        ge.evc_device["evc-001"]["status"] = "preparing"
+        ge.evc_device["evc-002"]["status"] = "SuspendedEVSE"
+        await ge.mapped_evc_tick(now)
+        assert commands == []
+        assert ge.charger_control_state == {}
+        ge.evc_device["evc-002"]["status"] = "preparing"
+        await ge.mapped_evc_tick(now)
+        assert commands == [("evc-002", "start-charge")]
+        assert "evc-001" not in ge.charger_control_state
+
+        ge.evc_device["evc-001"]["status"] = "charging"
+        commands.clear()
+        await ge.mapped_evc_tick(now)
+        assert commands == [("evc-001", "stop-charge")]
+        assert ge.charger_control_state["evc-001"] is False
+        ge.base.args_from_apps_yaml["wallbox_car_index"] = 3
+        commands.clear()
+        await ge.mapped_evc_tick(now)
+        assert commands == [("evc-001", "start-charge")]
+        assert ge.charger_control_plan_indices() == []
+        assert ge.charger_control_state == {}
+
+    return run_async(test())
 
 
 def _test_evc_control(my_predbat):
@@ -10928,7 +11028,7 @@ def _test_evc_control(my_predbat):
         ge.entity_attributes = plan
         refused = []
 
-        async def refuse(uuid, command, params):
+        async def refuse(uuid, command, params, **kwargs):
             """Refuse the command, as async_send_evc_command reports it: None."""
             refused.append((uuid, command))
             return None
@@ -13656,7 +13756,7 @@ def _test_evc_control_off_releases_held(my_predbat):
         ge_cloud._mock_storage = _Storage()
         commands = []
 
-        async def mock_send(uuid, command, params):
+        async def mock_send(uuid, command, params, **kwargs):
             """Record each EV charger command."""
             commands.append((uuid, command))
             return {"success": True}

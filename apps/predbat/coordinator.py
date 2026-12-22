@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from bindings import BINDING_SETTINGS, COMPACT_SETTINGS, SUMMED_SETTINGS, build_bindings, replay_bindings, slot_map, slot_value
+from charger_mapping import CHARGER_WIRING_LOCK
 from utils import is_secret_key
 
 SCHEMA_VERSION = 2
@@ -1058,8 +1059,51 @@ class Coordinator:
         charger_sources = {record["source"] for record in catalogue["chargers"]}
         car_sources = {record["source"] for record in catalogue["cars"]}
         if charger_sources and (car_sources - charger_sources):
-            conflicts.append({"kind": "contested_car_slots", "claimed_by": sorted(car_sources | charger_sources)})
+            with CHARGER_WIRING_LOCK:
+                if not self._independent_car_slots(catalogue, charger_sources):
+                    conflicts.append({"kind": "contested_car_slots", "claimed_by": sorted(car_sources | charger_sources)})
         return conflicts
+
+    def _independent_car_slots(self, catalogue, charger_sources):
+        """Only dismiss a possible collision when every supplier and mapped charger has a distinct car."""
+        components = getattr(self.base, "components", None)
+        dispatch = self.base.args.get("octopus_intelligent_slot")
+        planned = self.base.args.get("car_charging_planned")
+        count = self.base.args.get("num_cars")
+        if not components or not isinstance(dispatch, list) or not isinstance(planned, list) or type(count) is not int:
+            return False
+
+        occupied = set()
+        for car in catalogue["cars"]:
+            if car["source"] in charger_sources:
+                continue  # The charger reports its own car too.
+            entity = _bound_entity(car.get("entities", {}), "octopus_intelligent_slot")
+            if not entity or dispatch.count(entity["entity_id"]) != 1:
+                return False
+            index = dispatch.index(entity["entity_id"])
+            if index >= count or index in occupied:
+                return False
+            occupied.add(index)
+
+        # Read the assignments already validated by charger control. Never run selection or rewire here.
+        for source in charger_sources:
+            mapping = getattr(components.get_component(source), "car_mapping", None)
+            chargers = [record for record in catalogue["chargers"] if record["source"] == source]
+            if not mapping or not mapping.enabled or mapping.error or len(mapping.assignments) != len(chargers):
+                return False
+            for charger in chargers:
+                ids = charger.get("hardware_ids", {})
+                identity = ids.get("charger_id") or ids.get("serial")
+                entity = _bound_entity(charger.get("entities", {}), "car_charging_planned")
+                if not identity or not entity or planned.count(entity["entity_id"]) != 1:
+                    return False
+                index = planned.index(entity["entity_id"])
+                if index >= count or index in occupied or slot_value(dispatch, index):
+                    return False
+                if not any(car == index and mapping.identities.get(key) == identity for car, key, _ in mapping.assignments):
+                    return False
+                occupied.add(index)
+        return True
 
     def _resulting_config(self):
         """What apps.yaml actually ended up as, so every dump compares discovered against configured."""

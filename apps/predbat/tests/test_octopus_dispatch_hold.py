@@ -212,6 +212,26 @@ def _held(my_predbat):
     return [slot for slot in my_predbat.octopus_slots[0] if slot.get("held", False)]
 
 
+def _check_second_car(my_predbat, rates, expected):
+    """Only the independently planned car may take the shared discount, and only while it lasts."""
+    app = copy.copy(my_predbat)
+    app.octopus_intelligent_charging = True
+    app.manual_charge_times = app.manual_export_times = app.manual_demand_times = app.manual_freeze_charge_times = app.manual_freeze_export_times = []
+    app.car_charging_slots = [app.car_charging_slots[0], []]
+    app.car_charging_planned = app.car_charging_plan_enable = [True, True]
+    app.car_charging_exclusive = app.car_charging_plan_smart = [False, False]
+    app.car_charging_battery_size = [60.0, 90.0]
+    app.car_charging_rate = [2.2, 6.9]
+    app.car_charging_soc = [10.0, 20.0]
+    app.car_charging_limit = [45.0, 75.0]
+    app.car_charging_plan_time = ["07:00:00"] * 2
+    app.car_charging_plan_max_price = [7.0] * 2
+    app.low_rates_tariff, _, _ = app.rate_scan_window(rates, 5, 7.0, False)
+    app.fetch_sensor_data_car_planning()
+    active = app.car_charge_slot_kwh(app.minutes_now, app.minutes_now + 5, car_n=1) > 0
+    return _check("t35 peer plan at {}".format(app.minutes_now), app.car_planned_by_predbat == {1} and active == expected, app.car_charging_slots)
+
+
 def _run_boundary(my_predbat):
     """
     A poll can reach the next half hour before the fetch that learns of a withdrawal (GH#6876).
@@ -228,7 +248,9 @@ def _run_boundary(my_predbat):
             sensor = CAR_SENSOR + str(car_n)
             my_predbat.dynamic_load_car_sensors[car_n] = sensor
             my_predbat.set_state_wrapper(sensor, state)
-        _cycle(my_predbat, 1255, planned=[_dispatch(my_predbat, 1230, 1290)])
+        rates = _cycle(my_predbat, 1255, planned=[_dispatch(my_predbat, 1230, 1290)])
+        if len(sensors) == 2:
+            failed |= _check_second_car(my_predbat, rates, True)
         my_predbat.dynamic_load_car_poll(boundary + timedelta(seconds=seconds))
         failed |= _check("t35 no stale hold", boundary not in my_predbat.octopus_slots_held.get(0, {}))
         failed |= _check("t35 no stale confirmation", boundary + timedelta(minutes=30) not in my_predbat.dynamic_load_car_confirmed_periods.get(0, set()))
@@ -237,6 +259,8 @@ def _run_boundary(my_predbat):
         for minute in (1260, 1265):
             rates = _cycle(my_predbat, minute, seconds=seconds if minute == 1260 else 0)
             failed |= _check("t35 withdrawn at {}".format(minute), _day(rates, 1260, 1290), "rate {}".format(rates[minute]))
+            if len(sensors) == 2:
+                failed |= _check_second_car(my_predbat, rates, False)
 
     print("Test GH#6876-36: a fresh start seen on the boundary counts once the new cycle still lists the short dispatch")
     _reset(my_predbat)
@@ -379,7 +403,10 @@ def _run_missing_dispatches(my_predbat):
         return rates
 
     responses = {"action": None, "missing slots": {}, "invalid slots": {"slots": "invalid"}, "malformed slot": {"slots": [{}]}, "action empty": {"slots": []}}
-    for case in ("absent", "missing", "unavailable", "alternate", "empty", "camel empty", "alternate empty", *responses):
+    reversed_slot = _dispatch(app, 1350, 1320)
+    responses["backwards"] = {"slots": [reversed_slot]}
+    responses["zero duration"] = {"slots": [_dispatch(app, 1320, 1320)]}
+    for case in ("absent", "missing", "unavailable", "unknown", "alternate", "empty", "camel empty", "alternate empty", *responses):
         _reset(app)
         app.num_cars = 2
         app.args.update(octopus_intelligent_slot=[DISPATCH_SENSOR, peer], car_charging_loss=0.0, car_charging_soc=[50, 50])
@@ -413,8 +440,8 @@ def _run_missing_dispatches(my_predbat):
             app.set_state_wrapper(charger, "off", attributes={"planned_dispatches": []} if case == "alternate empty" else {})
         elif case == "absent":
             app.ha_interface.dummy_items.pop(DISPATCH_SENSOR)
-        elif case == "unavailable":
-            app.set_state_wrapper(DISPATCH_SENSOR, "unavailable", attributes={"planned_dispatches": []})
+        elif case in ("unavailable", "unknown"):
+            app.set_state_wrapper(DISPATCH_SENSOR, case, attributes={"planned_dispatches": []})
         elif case == "empty":
             # A genuine empty list must win even if the other spelling still reports the old dispatch.
             app.set_state_wrapper(DISPATCH_SENSOR, "off", attributes={"planned_dispatches": [], "plannedDispatches": [dispatch]})
@@ -439,8 +466,13 @@ def _run_missing_dispatches(my_predbat):
     # A live smart charge can still be unlisted. Attributes left on an unavailable sensor are stale.
     app.args.pop("octopus_intelligent_slot_action_config", None)
     app.set_state_wrapper(CAR_SENSOR, "on")
-    app.set_state_wrapper(DISPATCH_SENSOR, "unavailable", attributes={"planned_dispatches": [_dispatch(app, 1290, 1320)], "current_state": "SMART_CONTROL_IN_PROGRESS"})
-    failed |= _check("unavailable cannot create a discount", fetch(1290)[1290] == RATE_DAY and not app.octopus_slots_held[0])
+    current = _dispatch(app, 1290, 1320)
+    for state in ("unavailable", "unknown"):
+        app.set_state_wrapper(DISPATCH_SENSOR, state, attributes={"planned_dispatches": [current], "current_state": "SMART_CONTROL_IN_PROGRESS"})
+        failed |= _check(state + " cannot create a discount", fetch(1290)[1290] == RATE_DAY and not app.octopus_slots_held[0])
+    for bad in (reversed_slot, dict(current, source={}), dict(current, location=[]), dict(current, charge_in_kwh="nan"), dict(current, charge_in_kwh="bad"), dict(current, charge_in_kwh=10**400)):
+        app.set_state_wrapper(DISPATCH_SENSOR, "on", attributes={"planned_dispatches": [current, bad]})
+        failed |= _check("partial plan cannot create a discount", fetch(1290)[1290] == RATE_DAY and not app.octopus_slots_held[0])
     _device_state(app, "SMART_CONTROL_IN_PROGRESS")
     fetch(1295)
     failed |= _check("live unlisted charge without a list", fetch(1300)[1300] == RATE_LOW)

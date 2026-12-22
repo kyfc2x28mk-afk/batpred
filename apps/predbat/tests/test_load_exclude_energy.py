@@ -205,6 +205,30 @@ def _fetch_history(my_predbat, failed):
     return failed
 
 
+def _sparse_car_energy(my_predbat, failed):
+    """A second car's meter supplies EV energy once and must not become the first car's SoC source."""
+    meter = "sensor.custom_ev_energy"
+    heater = "sensor.heater_energy"
+    history = {meter: _cumulative_history(my_predbat, 0.03), heater: _cumulative_history(my_predbat, 0.01)}
+    with (
+        patch.dict(my_predbat.args, car_charging_energy=[None, meter], load_exclude_energy={"heater": heater, "duplicate": meter}),
+        patch.object(my_predbat, "car_charging_hold", True),
+        patch.object(my_predbat, "car_charging_energy_scale", 1.0),
+        patch.object(my_predbat, "car_charging_energy_warned", False),
+        patch.object(my_predbat, "num_cars", 2),
+        patch.object(my_predbat, "max_days_previous", 3),
+        patch.object(my_predbat, "get_history_wrapper", side_effect=lambda entity_id, **kwargs: [history[entity_id]]),
+    ):
+        cars = my_predbat.load_car_energy(my_predbat.now_utc)
+        other = my_predbat.load_excluded_energy(my_predbat.now_utc)
+        failed = _check(failed, my_predbat.car_manual_soc_energy_history(0, 120) is None, "the empty first car has no meter")
+        second = my_predbat.car_manual_soc_energy_history(1, 120)
+        for name, data, expected in (("all cars", cars, 1.8), ("second car", second, 1.8), ("other loads", other, 0.6)):
+            total = sum(my_predbat.get_from_incrementing(data, minute) for minute in range(60, 120)) if data else 0
+            failed = _check(failed, abs(total - expected) < 0.05, f"{name} expected {expected} kWh, got {total}")
+    return failed
+
+
 def _filtered_window(my_predbat, failed):
     """get_filtered_load_window() subtracts the excluded loads with car_charging_hold off, unless load_exclude_subtract is off."""
     reset_filtering(my_predbat)
@@ -445,6 +469,7 @@ def test_load_exclude_energy(my_predbat):
         failed = _entity_ids(failed)
         failed = _fetch_entities(my_predbat, failed)
         failed = _fetch_history(my_predbat, failed)
+        failed = _sparse_car_energy(my_predbat, failed)
         failed = _filtered_window(my_predbat, failed)
         failed = _car_energy_check(my_predbat, failed)
         failed = _integration_replaces(failed)

@@ -691,6 +691,8 @@ class Plan:
         slots = car_n < len(self.car_charging_slots) and self.car_charging_slots[car_n] or []
         run = None
         for slot in sorted(slots, key=lambda slot: slot["start"]):
+            if slot.get("forecast_only"):
+                continue
             if run and slot["start"] <= run[1]:
                 run[1] = max(run[1], slot["end"])
                 continue
@@ -715,6 +717,8 @@ class Plan:
         listed would store it as trusted and the next dispatch would start trusted (#6820).
         """
         slots = self.car_charging_slots[car_n] if car_n < len(self.car_charging_slots) else []
+        # Retained demand is not a listed dispatch. In particular it must not reset trust during a failed poll.
+        slots = [slot for slot in slots if not slot.get("forecast_only")]
         return any(slot.get("octopus", False) for slot in slots) or (not slots and self.car_on_octopus_intelligent(car_n))
 
     def car_on_octopus_intelligent(self, car_n):
@@ -1246,7 +1250,7 @@ class Plan:
 
             if cancelled and car_n < len(self.car_charging_slots):
                 for slot in self.car_charging_slots[car_n]:
-                    if slot["end"] > self.minutes_now:
+                    if not slot.get("forecast_only") and slot["end"] > self.minutes_now:
                         if slot.get("kwh", 0) > 0:
                             slot["kwh_cancelled"] = slot["kwh"]
                         slot["kwh"] = 0
@@ -1288,6 +1292,9 @@ class Plan:
             # A poll can cross the half hour before the fetch that sees a withdrawal (#6876).
             # Keep the sensor edge above, but wait for this half hour's plan before confirming it.
             if minute // 30 > self.minutes_now // 30 and self.octopus_slots_planned.get(car_n):
+                continue
+            # A supplier update can also invalidate a future start within this half hour.
+            if not self.dispatch_plan_current(car_n, now, poll=True):
                 continue
             if self.dynamic_load_car_target(car_n, minute, now) != self.dynamic_load_car_cancelled.get(car_n, False):
                 due = True

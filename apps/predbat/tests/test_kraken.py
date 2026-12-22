@@ -3027,6 +3027,57 @@ def test_fetch_dispatches_reports_whether_any_device_fetched():
     assert asyncio.run(api.async_fetch_dispatches()) is True
 
 
+def test_dispatch_failure_cannot_republish_a_discount():
+    """An unavailable plan must not start a new half hour, even after a peer refresh and restart."""
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(minutes=10)).isoformat()
+    end = (now + timedelta(minutes=10)).isoformat()
+    prior = [{"start": start, "end": end, "charge_in_kwh": 2.0}]
+    completed = [{"start": (now - timedelta(hours=2)).isoformat(), "end": (now - timedelta(hours=1)).isoformat()}]
+
+    def published(api):
+        """Read the same sensor values that reach the planner and the charger controller."""
+        api.dashboard_item = MagicMock()
+        api.set_arg = MagicMock()
+        api.get_arg = MagicMock(return_value=2)
+        api._publish_dispatch_sensors()
+        return [(call.args[1], call.kwargs["attributes"]["planned_dispatches"], call.kwargs["attributes"]["completed_dispatches"]) for call in api.dashboard_item.call_args_list]
+
+    empty = {"flexPlannedDispatches": [], "completedDispatches": []}
+    malformed = {"flexPlannedDispatches": None, "completedDispatches": [None, {"start": start, "end": end, "meta": "bad"}]}
+    for response in (None, {}, {"flexPlannedDispatches": None}, {"flexPlannedDispatches": [*prior, {}]}, {"flexPlannedDispatches": "bad"}, malformed):
+        api = make_kraken_api()
+        storage = attach_fake_storage(api)
+        api.intelligent_devices = {"dev-1": {"planned_dispatches": prior, "completed_dispatches": completed}, "dev-2": {"planned_dispatches": prior, "completed_dispatches": []}}
+        api.async_graphql_query = AsyncMock(side_effect=[response, empty])
+        assert asyncio.run(api.async_fetch_dispatches())
+        assert api.async_graphql_query.await_count == 2
+        expected = [("off", None, completed), ("off", [], [])]
+        assert published(api) == expected
+        asyncio.run(api.save_kraken_cache())
+        saved = storage.data[("kraken", api._cache_filename())]["intelligent_devices"]
+        assert saved["dev-1"]["planned_dispatches"] is None and saved["dev-1"]["forecast_dispatches"][0]["end"] == end
+        assert saved["dev-2"]["planned_dispatches"] == []
+        restarted = make_kraken_api()
+        attach_fake_storage(restarted).data = storage.data
+        asyncio.run(restarted.load_kraken_cache())
+        # A quick restart has no current supplier observation for either device.
+        assert published(restarted) == [("off", None, completed), ("off", None, [])]
+        assert restarted.intelligent_devices["dev-1"]["planned_dispatches"]
+        assert restarted.intelligent_devices["dev-2"]["planned_dispatches"] == []
+        api.async_graphql_query = AsyncMock(return_value=empty)
+        assert asyncio.run(api.async_fetch_dispatches())
+        assert published(api) == [("off", [], completed), ("off", [], [])]
+
+    # Optional metadata can be null. Keep the metered record even beside a bad row.
+    api = make_kraken_api()
+    api.intelligent_devices = {"dev-1": {}}
+    metered = dict(completed[0], delta=2, meta=None)
+    api.async_graphql_query = AsyncMock(return_value={"completedDispatches": [None, metered]})
+    assert asyncio.run(api.async_fetch_dispatches())
+    assert published(api) == [("off", None, [dict(completed[0], charge_in_kwh=2.0, source=None, location=None)])]
+
+
 def test_run_failed_dispatch_fetch_is_not_a_refresh():
     """When every dispatch query fails, run() must not stamp the cached dispatches as freshly fetched (#5582)."""
     from datetime import datetime, timedelta

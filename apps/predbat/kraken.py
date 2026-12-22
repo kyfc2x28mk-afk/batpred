@@ -23,6 +23,7 @@ from component_base import ComponentBase
 from billing import BillingReader
 from const import TIME_FORMAT
 from utils import (
+    dispatch_rows,
     filter_payment_method,
     Backoff,
     is_edge_block_body,
@@ -333,6 +334,7 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
         # maps device_id -> device metadata + planned/completed dispatch lists. Empty for the common
         # case of an account with no connected EV/charger. Cached to storage so it survives restart.
         self.intelligent_devices = {}
+        self._unavailable_dispatch_plans = set()
         self.dispatch_fetched_at = None
 
         # EDF Flextras booked free hours, published as free electricity sessions. flextras_sessions
@@ -464,14 +466,21 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
                         return None
                     body = await response.json()
 
+            if not isinstance(body, dict):
+                self.log(f"Warn: Kraken: Invalid GraphQL response for {request_context}")
+                self.failures_total += 1
+                return None
+
             if body and is_kraken_rate_limit_error(body.get("errors")):
                 self.start_graphql_rate_limit_backoff("rate limited")
 
             # Check for auth errors — retry once after token refresh
-            if body and "errors" in body and _retry_count == 0:
-                for error in body.get("errors", []):
-                    error_code = error.get("extensions", {}).get("errorCode", "")
-                    if error_code in KRAKEN_AUTH_ERROR_CODES:
+            if isinstance(body.get("errors"), list) and _retry_count == 0:
+                for error in body["errors"]:
+                    if not isinstance(error, dict) or not isinstance(error.get("extensions"), dict):
+                        continue
+                    error_code = error["extensions"].get("errorCode")
+                    if isinstance(error_code, str) and error_code in KRAKEN_AUTH_ERROR_CODES:
                         self.log(f"Kraken: Auth error {error_code}, refreshing token and retrying")
                         refreshed = await self.handle_oauth_401()
                         if refreshed:
@@ -1297,6 +1306,12 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
         self.rates_fetched_at = data.get("rates_fetched_at")
         if isinstance(data.get("intelligent_devices"), dict):
             self.intelligent_devices = data.get("intelligent_devices")
+            # A restored schedule can protect the battery until the next poll. A recent
+            # account timestamp does not prove that this particular device refreshed.
+            self._unavailable_dispatch_plans.update(self.intelligent_devices)
+            for device in self.intelligent_devices.values():
+                if "forecast_dispatches" in device:
+                    device["planned_dispatches"] = device.pop("forecast_dispatches")
         self.dispatch_fetched_at = data.get("dispatch_fetched_at")
         self.flextras_property_id = data.get("flextras_property_id")
         if isinstance(data.get("flextras_sessions"), list):
@@ -1330,7 +1345,7 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
             "export_rates_available": self.export_rates_available,
             "tariff_fetched_at": self.tariff_fetched_at,
             "rates_fetched_at": self.rates_fetched_at,
-            "intelligent_devices": self.intelligent_devices,
+            "intelligent_devices": {key: self._dispatch_view(key, device) for key, device in (self.intelligent_devices or {}).items()},
             "dispatch_fetched_at": self.dispatch_fetched_at,
             "flextras_property_id": self.flextras_property_id,
             "flextras_sessions": self.flextras_sessions,
@@ -1559,6 +1574,23 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
         merged.sort(key=lambda d: d.get("start") or "")
         return merged
 
+    def _dispatch_view(self, device_id, device):
+        """Separate unexpired forecast load from evidence of a dispatch, including on disk."""
+        if device_id in self._unavailable_dispatch_plans:
+            now = datetime.now(timezone.utc)
+            forecast = []
+            for row in device.get("planned_dispatches") or []:
+                if not isinstance(row, dict):
+                    return dict(device, planned_dispatches=None, forecast_dispatches=[])
+                start = self._parse_dispatch_dt(row.get("start"))
+                end = self._parse_dispatch_dt(row.get("end"))
+                if not start or not end or not start.tzinfo or not end.tzinfo or end <= start:
+                    return dict(device, planned_dispatches=None, forecast_dispatches=[])
+                if end > now:
+                    forecast.append({"start": row["start"], "end": row["end"], "energyAddedKwh": row.get("charge_in_kwh"), "type": row.get("source")})
+            return dict(device, planned_dispatches=None, forecast_dispatches=self._normalize_dispatches(forecast, completed=False))
+        return device
+
     async def async_fetch_dispatches(self):
         """Fetch planned + completed dispatches for each known device and merge them in.
 
@@ -1570,18 +1602,27 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
         dispatches_fetched_at (published as an attribute), so a device whose query failed keeps its
         cached lists and its old timestamp even when another device refreshed.
         """
+        poll = self._dispatch_poll = getattr(self, "_dispatch_poll", 0) + 1
         fetched = False
         for device_id, device in self.intelligent_devices.items():
             data = await self.async_graphql_query(
                 KRAKEN_DISPATCHES_QUERY.format(account_number=self.account_id, device_id=device_id),
                 "dispatches",
             )
-            if data is None:
+            if self._dispatch_poll != poll:
+                return False  # A later poll has taken over, even if its plan was empty.
+            if not isinstance(data, dict):
+                self._unavailable_dispatch_plans.add(device_id)
                 continue
             fetched = True
-            device["dispatches_fetched_at"] = datetime.now(timezone.utc).isoformat()
-            device["planned_dispatches"] = self._normalize_dispatches(data.get("flexPlannedDispatches"), completed=False)
-            new_completed = self._normalize_dispatches(data.get("completedDispatches"), completed=True)
+            plan, history, complete = dispatch_rows(data, self._parse_dispatch_dt)
+            if not complete:
+                self._unavailable_dispatch_plans.add(device_id)
+            else:
+                self._unavailable_dispatch_plans.discard(device_id)
+                device["dispatches_fetched_at"] = datetime.now(timezone.utc).isoformat()
+                device["planned_dispatches"] = self._normalize_dispatches(plan, completed=False)
+            new_completed = self._normalize_dispatches(history, completed=True)
             device["completed_dispatches"] = self._merge_completed_dispatches(device.get("completed_dispatches", []), new_completed)
         return fetched
 
@@ -1598,6 +1639,7 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
         now = datetime.now(timezone.utc)
         slot_list = []
         for device_id, device in self.intelligent_devices.items():
+            device = self._dispatch_view(device_id, device)
             index_suffix = self._device_index_suffix(device_id)
             suffix = "intelligent_dispatch_" + index_suffix if index_suffix else "intelligent_dispatch"
             entity = self.get_entity_name("binary_sensor", suffix)
@@ -1612,6 +1654,8 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
                     break
 
             attributes = {"friendly_name": "Kraken Intelligent Dispatches", "icon": "mdi:flash", **device}
+            if hasattr(self.base, "record_local_dispatch"):
+                self.base.record_local_dispatch(entity, attributes, now, KRAKEN_DISPATCH_REFRESH_MINUTES)
             self.dashboard_item(entity, "on" if active else "off", attributes=attributes, app="kraken")
 
         # Wire the dispatch sensors so predbat treats them as car-charging slots (like Octopus IOG),

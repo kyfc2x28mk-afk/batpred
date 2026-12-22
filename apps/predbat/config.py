@@ -19,7 +19,7 @@ and calculation options.
 """
 
 from predbat import THIS_VERSION
-from const import OPTIONS_TIME, PREDBAT_MODE_OPTIONS, PREDBAT_MODE_CONTROL_CHARGEDISCHARGE
+from const import OPTIONS_TIME, PREDBAT_MAX_CARS, PREDBAT_MODE_OPTIONS, PREDBAT_MODE_CONTROL_CHARGEDISCHARGE
 
 # Predbat update options
 PREDBAT_UPDATE_OPTIONS = [f"{THIS_VERSION} Loading..."]
@@ -3047,6 +3047,18 @@ APPS_SCHEMA = {
     "ge_cloud_direct": {"type": "boolean", "description": "Uses Predbat's direct GivEnergy Cloud integration for live inverter data and control."},
     "ge_cloud_automatic": {"type": "boolean", "description": "Allows the GivEnergy Cloud integration to discover the inverter and populate its matching Predbat settings automatically."},
     "ge_cloud_load_today_ignore": {"type": "boolean", "description": "Ignores GivEnergy Cloud's load-today total when automatic cloud configuration is active."},
+    "gateway_evc_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index for one Gateway OCPP charge point, or a mapping from one full quoted charge-point ID to a car index. Requires gateway_evc_automatic.",
+    },
+    "ge_cloud_evc_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index for one GivEnergy Cloud charger, or a mapping of quoted charger serials to distinct car indices. Requires ge_cloud_automatic_evc. Omit to keep serial order.",
+    },
     "ge_cloud_automatic_evc": {"type": "boolean", "description": "Allows GivEnergy Cloud discovery to configure a connected GivEnergy EV charger automatically."},
     "ge_cloud_evc_control": {"type": "boolean", "description": "Allows Predbat to send supported charging commands to the discovered GivEnergy EV charger."},
     "ge_cloud_evc_direct": {"type": "boolean", "description": "Uses GivEnergy Cloud for your EV charger only, without ge_cloud_direct; the inverters are not read or written."},
@@ -3216,13 +3228,20 @@ APPS_SCHEMA = {
         "type": "sensor|sensor_list",
         "sensor_type": "float",
         "transient_ok": True,
+        "blank_entries": True,
         "description": "Home Assistant energy entity for each EV charger, used for today's charging total on Overview.",
     },
     "load_exclude_energy": {
         "type": "dict",
         "description": "Named Home Assistant energy entities (kWh, counting up through the day) for loads other than EV chargers, such as a heat pump or hot-water tank, removed from the house load history so the load forecast leaves them out.",
     },
-    "car_charging_power": {"type": "sensor|sensor_list", "sensor_type": "float", "transient_ok": True, "description": "Live EV-charger power entity or list of entities, used to show charging power and separate EV demand from household load."},
+    "car_charging_power": {
+        "type": "sensor|sensor_list",
+        "sensor_type": "float",
+        "transient_ok": True,
+        "blank_entries": True,
+        "description": "Live EV-charger power entity or list of entities, used to show charging power and separate EV demand from household load.",
+    },
     "car_charging_status": {
         "type": "sensor|sensor_list",
         "sensor_type": "string",
@@ -3233,15 +3252,22 @@ APPS_SCHEMA = {
     },
     "num_cars": {"type": "integer", "zero": True, "description": "Number of EVs or chargers Predbat should model. Car-specific lists normally require one entry per car."},
     "car_names": {"type": "string_list", "entries": "num_cars", "optional_entries": True, "description": "Optional display names for each car on the modern Overview page, in the same order as other car settings."},
-    "car_charging_planned": {"type": "sensor|sensor_list", "sensor_type": "string|boolean", "entries": "num_cars", "description": "Entity for each car indicating whether a charging session is planned by its external charger or tariff integration."},
+    "car_charging_planned": {
+        "type": "sensor|sensor_list",
+        "sensor_type": "string|boolean",
+        "entries": "num_cars",
+        "blank_entries": True,
+        "description": "Entity for each car indicating whether a charging session is planned by its external charger or tariff integration.",
+    },
     "car_charging_plugged": {
         "type": "sensor|sensor_list",
         "sensor_type": "string|boolean",
         "entries": "num_cars",
+        "blank_entries": True,
         "description": "Optional sensor per car that says only whether the car is plugged in, whether or not it still wants charge. Used to reset the manual car SoC when the car is unplugged.",
     },
     "car_charging_planned_response": {"type": "string_list", "description": "State values from car_charging_planned that Predbat should interpret as a planned charging session."},
-    "car_charging_now": {"type": "sensor|sensor_list", "sensor_type": "string|boolean", "entries": "num_cars", "description": "Entity for each car indicating whether it is currently charging."},
+    "car_charging_now": {"type": "sensor|sensor_list", "sensor_type": "string|boolean", "entries": "num_cars", "blank_entries": True, "description": "Entity for each car indicating whether it is currently charging."},
     "car_charging_now_response": {"type": "string_list", "description": "State values from car_charging_now that Predbat should interpret as actively charging."},
     "car_charging_battery_size": {"type": "sensor", "zero": False, "sensor_type": "float", "entries": "num_cars", "description": "Usable battery capacity for each EV in kWh, supplied as a value or Home Assistant sensor."},
     "car_charging_soc": {
@@ -3353,8 +3379,20 @@ APPS_SCHEMA = {
     "myenergi_key": {"type": "string", "empty": False, "description": "myenergi API credential or access key."},
     "myenergi_token_expires_at": {"type": "string", "empty": False, "description": "Expiry time of the saved myenergi access token. Predbat maintains this value automatically."},
     "myenergi_token_hash": {"type": "string", "empty": False, "description": "Hash used to detect whether the stored myenergi token changed. Predbat maintains this value automatically."},
+    "ohme_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index or quoted Ohme device ID mapped to a car index. Requires ohme_automatic. Omit to keep Ohme on Car 0.",
+    },
     "myenergi_automatic": {"type": "boolean", "description": "Allows Predbat to discover myenergi devices and populate matching apps.yaml settings automatically."},
     "myenergi_automatic_zappi": {"type": "boolean", "description": "Allows myenergi discovery to configure connected Zappi chargers automatically."},
+    "myenergi_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index for one Zappi, or a mapping of quoted Zappi serials to distinct car indices. Requires myenergi_automatic and myenergi_automatic_zappi. Omit to keep serial order.",
+    },
     "myenergi_automatic_eddi": {"type": "boolean", "description": "Allows myenergi discovery to configure connected Eddi diverters automatically."},
     "myenergi_enable_controls": {"type": "boolean", "description": "Allows Predbat to send supported control commands to myenergi; disable for monitoring only."},
     "myenergi_poll_seconds": {"type": "integer", "zero": False, "description": "Seconds between myenergi status refreshes. Shorter intervals increase API and network use."},
@@ -3362,12 +3400,24 @@ APPS_SCHEMA = {
     "wallbox_username": {"type": "string", "empty": False, "description": "Wallbox account email address."},
     "wallbox_password": {"type": "string", "empty": False, "description": "Wallbox account password. Keep it in secrets.yaml."},
     "wallbox_automatic": {"type": "boolean", "description": "Sets Predbat's car charging entities to the Wallbox chargers and raises num_cars to match (default true)."},
-    "wallbox_control": {"type": "boolean", "description": "Lets Predbat pause and resume each Wallbox charger from its own car charging plan. Needs wallbox_automatic; released by read only mode."},
+    "wallbox_control": {"type": "boolean", "description": "Lets Predbat pause and resume each Wallbox charger from its own car charging plan. Needs wallbox_automatic. Read-only blocks writes for explicit assignments and releases positional chargers."},
+    "wallbox_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index for one Wallbox, or a mapping of quoted Wallbox charger IDs to distinct car indices. Requires wallbox_automatic. Omit to keep charger order.",
+    },
     "wallbox_poll_seconds": {"type": "integer", "zero": False, "description": "How often to poll the Wallbox cloud in seconds, 60 to 1800 in steps of 60 (default 120)."},
     "hypervolt_username": {"type": "string", "empty": False, "description": "Hypervolt account email address."},
     "hypervolt_password": {"type": "string", "empty": False, "description": "Hypervolt account password. Keep it in secrets.yaml."},
     "hypervolt_automatic": {"type": "boolean", "description": "Sets Predbat's car charging entities to the Hypervolt chargers and raises num_cars to match (default true)."},
-    "hypervolt_control": {"type": "boolean", "description": "Lets Predbat stop and start each Hypervolt charger from its own car charging plan. Needs hypervolt_automatic; released by read only mode."},
+    "hypervolt_control": {"type": "boolean", "description": "Needs hypervolt_automatic. Follows the car plan. Read-only blocks all charger writes with hypervolt_car_index set. Otherwise it hands chargers back."},
+    "hypervolt_car_index": {
+        "type": "integer|dict",
+        "min": 0,
+        "max": PREDBAT_MAX_CARS - 1,
+        "description": "Optional zero-based car index for a single Hypervolt, or a mapping of quoted Hypervolt hardware IDs to distinct car indices. Requires hypervolt_automatic. Omit to keep charger order.",
+    },
     "fox_key": {"type": "string", "empty": False, "description": "FoxESS Cloud API credential or access key."},
     "fox_automatic": {"type": "boolean", "description": "Allows Predbat to discover FoxESS Cloud devices and populate matching apps.yaml settings automatically."},
     "fox_automatic_ignore_pv": {"type": "boolean", "description": "Keeps FoxESS Cloud automatic discovery enabled but ignores its PV data when solar generation comes from another source."},

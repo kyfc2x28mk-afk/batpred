@@ -42,6 +42,7 @@ from const import (
     OCTOPUS_BACKEND_API_URL,
 )
 from utils import (
+    dispatch_rows,
     RepeatLogGate,
     str2time,
     minutes_to_time,
@@ -1022,6 +1023,7 @@ class OctopusAPI(ComponentBase):
         self.saving_sessions = {}
         self.saving_sessions_to_join = []
         self.intelligent_devices = {}
+        self._unavailable_dispatch_plans = set()
         # Set by async_get_intelligent_devices() when the devices list failed and the known devices were
         # refreshed from the cache instead, so async_update_intelligent_devices() prunes nothing that poll
         self.intelligent_device_list_failed = False
@@ -1232,18 +1234,22 @@ class OctopusAPI(ComponentBase):
             # after a failed one at startup, which would otherwise wait for the next device refresh (GH#5994)
             await self.fetch_tariffs(self.tariffs)
 
+        dispatch_changed = False
         if sensor_due:
             # 2-minute refresh of intelligent dispatches and the dispatch sensor so new slots are
             # picked up quickly. Stamp before fetching so the fetch/publish duration can't slip
             # the cadence past the next run
             self.sensor_updated_at = datetime.now()
+            old_signature = self.intelligent_dispatch_signature
+            old_grace = self.intelligent_planned_empty_since.copy()
             await self.async_update_intelligent_devices(self.account_id)
             await self.async_intelligent_update_sensor(self.account_id)
+            dispatch_changed = old_signature != self.intelligent_dispatch_signature or old_grace != self.intelligent_planned_empty_since
 
         await self.async_update_billing(first)
 
-        if tariff_due or device_due:
-            # Don't save cache every 2 minutes, if we lose it then we re-fresh it anyhow
+        if tariff_due or device_due or dispatch_changed:
+            # Persist changes promptly. A restart during a re-plan must not revive a withdrawn list.
             await self.save_octopus_cache()
 
         # Wire the discovered entities into args. This has to come after the sensor refresh above,
@@ -1419,6 +1425,7 @@ class OctopusAPI(ComponentBase):
             self.account_data = data.get("account_data", {})
             self.saving_sessions = data.get("saving_sessions", {})
             self.intelligent_devices = data.get("intelligent_devices", {})
+            self.intelligent_planned_empty_since = data.get("intelligent_planned_empty_since", {})
             self.graphql_token = data.get("kraken_token")
             self.tariff_fetched_at = data.get("tariff_fetched_at")
             self.device_fetched_at = data.get("device_fetched_at")
@@ -1431,13 +1438,15 @@ class OctopusAPI(ComponentBase):
             self.saving_sessions = {}
         if not isinstance(self.intelligent_devices, dict):
             self.intelligent_devices = {}
+        self._unavailable_dispatch_plans.update(self.intelligent_devices)
 
     async def save_octopus_cache(self):
         """Save the octopus user cache (account data, tokens, sessions, devices) via the storage component."""
         octopus_cache = {
             "account_data": self.account_data,
             "saving_sessions": self.saving_sessions,
-            "intelligent_devices": self.intelligent_devices,
+            "intelligent_devices": {key: self._dispatch_view(key, device) for key, device in (self.intelligent_devices or {}).items()},
+            "intelligent_planned_empty_since": self.intelligent_planned_empty_since.copy(),
             "kraken_token": self.graphql_token,
             "tariff_fetched_at": self.tariff_fetched_at,
             "device_fetched_at": self.device_fetched_at,
@@ -3297,6 +3306,7 @@ class OctopusAPI(ComponentBase):
         """
         Get the intelligent dispatches/device
         """
+        poll = self._dispatch_poll = getattr(self, "_dispatch_poll", 0) + 1
         results = {}
         if device_id:
             self.log("OctopusAPI: Fetching intelligent dispatches for device {}".format(device_id))
@@ -3340,7 +3350,7 @@ class OctopusAPI(ComponentBase):
                 device_setting_result = {}
                 planned = []
                 # Get previously completed dispatches, as we want to keep the old ones and merge
-                completed = self.get_intelligent_completed_dispatches(IntelligentdeviceID)
+                completed = [dict(row) for row in self.get_intelligent_completed_dispatches(IntelligentdeviceID) or []]
 
                 dispatch_result = await self.async_graphql_query(intelligent_dispatches_query.format(account_id=account_id, device_id=IntelligentdeviceID), "get-intelligent-dispatches", ignore_errors=True)
                 if IntelligentdeviceID:
@@ -3389,15 +3399,15 @@ class OctopusAPI(ComponentBase):
                     "vehicle_battery_size_in_kwh": vehicleBatterySizeInKwh,
                     "device_id": IntelligentdeviceID,
                 }
+                if self._dispatch_poll != poll:
+                    return None  # Never install an older poll over a newer decision.
+                if not isinstance(dispatch_result, dict):
+                    dispatch_result = {}
+                plannedDispatches, completedDispatches, complete = dispatch_rows(dispatch_result, parse_date_time)
                 if dispatch_result:
-                    plannedDispatches = dispatch_result.get("flexPlannedDispatches") or []
-                    completedDispatches = dispatch_result.get("completedDispatches") or []
-                    for plannedDispatch in plannedDispatches:
+                    for plannedDispatch in plannedDispatches if complete else []:
                         start = plannedDispatch.get("start", None)
                         end = plannedDispatch.get("end", None)
-                        if not (start and end):
-                            self.log("Warn: OctopusAPI: Planned dispatch missing start or end time, skipping: {}".format(plannedDispatch))
-                            continue
                         delta = plannedDispatch.get("energyAddedKwh", plannedDispatch.get("delta", None))
                         dispatch_type = plannedDispatch.get("type", "")
                         meta = plannedDispatch.get("meta", {})
@@ -3420,11 +3430,8 @@ class OctopusAPI(ComponentBase):
                     for completedDispatch in completedDispatches:
                         start = completedDispatch.get("start", None)
                         end = completedDispatch.get("end", None)
-                        if not (start and end):
-                            self.log("Warn: OctopusAPI: Completed dispatch missing start or end time, skipping: {}".format(completedDispatch))
-                            continue
                         delta = completedDispatch.get("delta", None)
-                        meta = completedDispatch.get("meta", {})
+                        meta = completedDispatch.get("meta") or {}
                         try:
                             delta = dp4(float(delta))
                         except (ValueError, TypeError):
@@ -3441,7 +3448,7 @@ class OctopusAPI(ComponentBase):
                         if not found:
                             completed.append(dispatch)
                 current_state = self.dispatch_current_state(dispatch_result, IntelligentdeviceID)
-                if not dispatch_result or dispatch_result.get("flexPlannedDispatches") is None:
+                if not complete:
                     # The dispatch query failed (e.g. rate limited), or Octopus answered it without the planned
                     # dispatches: an error on that field (KT-CT-4340, "Unable to fetch planned dispatches") comes
                     # back as null beside the rest of the data, where no dispatches is an empty list (#5492).
@@ -3455,6 +3462,12 @@ class OctopusAPI(ComponentBase):
                         self.log("Warn: OctopusAPI: Dispatch fetch failed for intelligent device {}, reusing the last known planned dispatches".format(IntelligentdeviceID))
                 else:
                     planned = self.planned_dispatches_for_state(IntelligentdeviceID, planned, current_state)
+
+                # A list retained during an in-progress empty answer is still a forecast.
+                if complete and (plannedDispatches or not planned):
+                    self._unavailable_dispatch_plans.discard(IntelligentdeviceID)
+                else:
+                    self._unavailable_dispatch_plans.add(IntelligentdeviceID)
 
                 # Sort by start time
                 planned = sorted([x for x in planned if x.get("start")], key=lambda x: parse_date_time(x.get("start")))
@@ -3582,6 +3595,12 @@ class OctopusAPI(ComponentBase):
                     dispatch["charge_in_kwh"] = dp4(delta * remaining_minutes / total_minutes)
                 dispatch["start"] = now.strftime(DATE_TIME_STR_FORMAT)
 
+    def _dispatch_view(self, device_id, device):
+        """Keep the last answer for #5492 recovery, without presenting it as fresh after a failure."""
+        if device_id in self._unavailable_dispatch_plans:
+            return dict(device, dispatch_fresh=False, current_state=None)
+        return device
+
     async def async_intelligent_update_sensor(self, account_id):
         """
         Update the intelligent device sensor
@@ -3594,7 +3613,7 @@ class OctopusAPI(ComponentBase):
 
         dispatch_slots = []
         for device_id in sorted(intelligent_devices):
-            device = intelligent_devices[device_id]
+            device = self._dispatch_view(device_id, intelligent_devices[device_id])
             device_index = self.device_id_to_index_suffix(device_id)
             planned = device.get("planned_dispatches", [])
             completed = device.get("completed_dispatches", [])
@@ -3609,7 +3628,10 @@ class OctopusAPI(ComponentBase):
                     if start <= self.now_utc_exact and end > self.now_utc_exact:
                         active_event = True
             dispatch_attributes = {"friendly_name": "Octopus Intelligent Dispatches", "icon": "mdi:flash", **device}
-            self.dashboard_item(self.get_entity_name("binary_sensor", "intelligent_dispatch", index=device_index), "on" if active_event else "off", attributes=dispatch_attributes, app="octopus")
+            entity = self.get_entity_name("binary_sensor", "intelligent_dispatch", index=device_index)
+            if hasattr(self.base, "record_local_dispatch"):
+                self.base.record_local_dispatch(entity, dispatch_attributes, self.now_utc_exact)
+            self.dashboard_item(entity, "on" if active_event else "off", attributes=dispatch_attributes, app="octopus")
             self.publish_smart_control_switch(device_id, device)
             dispatch_slots.append(planned + completed)
 
@@ -4188,7 +4210,7 @@ class Octopus:
                         if not export and not turn_up:
                             self.load_scaling_dynamic[minute] = self.load_scaling_saving
 
-    def decode_octopus_slot(self, car_n, slot, raw=False, boundaries_only=False):
+    def decode_octopus_slot(self, car_n, slot, raw=False, boundaries_only=False, validate_plan=False):
         """
         Decode IOG slot
 
@@ -4198,8 +4220,8 @@ class Octopus:
         build_dispatch_timeline() review). Only start/end are meaningful there.
         """
         if "start" in slot:
-            start = strptime_aware(slot["start"], TIME_FORMAT)
-            end = strptime_aware(slot["end"], TIME_FORMAT)
+            start = str2time(slot["start"])
+            end = str2time(slot["end"])
         else:
             start = strptime_aware(slot["startDtUtc"], TIME_FORMAT_OCTOPUS)
             end = strptime_aware(slot["endDtUtc"], TIME_FORMAT_OCTOPUS)
@@ -4210,6 +4232,17 @@ class Octopus:
         start_minutes = minutes_to_time(start, self.midnight_utc)
         end_minutes = minutes_to_time(end, self.midnight_utc)
         org_minutes = end_minutes - start_minutes
+
+        # Reject a partial plan before it can either establish or withdraw a discount.
+        # Check the actual instants before rounding. A genuine short dispatch is valid.
+        if validate_plan:
+            energy = slot.get("charge_in_kwh", slot.get("energy", slot.get("chargeKwh")))
+            if end <= start or any(label is not None and not isinstance(label, str) for label in (source, location)):
+                raise ValueError("Invalid planned dispatch")
+            if energy is None and location == "" and source == "":
+                raise ValueError("Empty planned dispatch")
+            if energy is not None and (isinstance(energy, bool) or not math.isfinite(float(energy) * max(1, org_minutes))):
+                raise ValueError("Invalid planned energy")
 
         # Cap slot times into the forecast itself
         if not raw:
@@ -4956,12 +4989,13 @@ class Octopus:
                 part_start, part_end = max(raw_start, -12 * 60), min(raw_end, 0)
                 if part_end > part_start and not self.dispatch_never_happened(raw_end, raw_kwh):
                     parts.append((part_start, part_end, raw_kwh * (part_end - part_start) / (raw_end - raw_start)))
-            if kwh == 0 and start_minutes <= self.minutes_now < end_minutes:
-                remaining_minutes = end_minutes - self.minutes_now
+            active_minute = int(self.dynamic_load_car_minute(self.now_utc_real)) if kwh == 0 and slot.get("supplier_dispatch") else self.minutes_now
+            if kwh == 0 and start_minutes <= active_minute < end_minutes:
+                remaining_minutes = end_minutes - active_minute
                 kwh = remaining_minutes * self.car_charging_rate[car_n] / 60.0
-                if start_minutes < self.minutes_now:
-                    parts.append((start_minutes, self.minutes_now, 0))
-                start_minutes = self.minutes_now  # align span with the synthesised kwh so downstream rate calculations are consistent
+                if start_minutes < active_minute:
+                    parts.append((start_minutes, active_minute, 0))
+                start_minutes = active_minute  # align the span with the synthesised kwh
             if kwh > 0:
                 parts.append((start_minutes, end_minutes, kwh))
             for start_minutes, end_minutes, kwh in parts:
@@ -5488,6 +5522,9 @@ class Octopus:
                 if start not in held:
                     del held_until[start]
             held_charged.intersection_update(held)
+            if now is not None and not self.dispatch_plan_current(car_n, now, poll=True):
+                # Keep any existing hold until the next fetch, without crediting the old plan.
+                continue
             strip_from = self.dynamic_load_car_strip_from(car_n)
             if strip_from is not None and strip_from < period_minute + 30:
                 held.pop(period_start, None)
@@ -5653,6 +5690,9 @@ class Octopus:
         entity_id = self.get_arg("octopus_intelligent_slot", None, index=car_n, indirect=False)
         if not entity_id or not isinstance(entity_id, str) or entity_id.startswith("re:"):
             return False
+        local = self.local_dispatch_snapshot(entity_id) if hasattr(self, "local_dispatch_snapshot") else None
+        if local is not None:
+            return local["current_state"] == OCTOPUS_STATE_SMART_CONTROL_IN_PROGRESS
         return self.get_state_wrapper(entity_id=entity_id, attribute="current_state") == OCTOPUS_STATE_SMART_CONTROL_IN_PROGRESS and self.get_state_wrapper(entity_id=entity_id) not in ("unavailable", "unknown")
 
     def octopus_held_state(self):
@@ -5840,6 +5880,10 @@ class Octopus:
         for period_start in sorted(held):
             period_end = period_start + timedelta(minutes=30)
             end = min(period_end, self.now_utc)
+            if planned is None and period_start == self.now_utc:
+                # A re-fetch in the same five-minute step still has a zero-length rounded
+                # span. One minute suffices to price the already-held period, and only it.
+                end = period_start + timedelta(minutes=1)
             if end <= period_start or period_end + timedelta(minutes=hold_minutes) <= self.now_utc:
                 continue
             period_minute = minutes_to_time(period_start, self.midnight_utc)

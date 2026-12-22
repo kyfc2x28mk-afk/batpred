@@ -136,6 +136,7 @@ from github import GitHub
 from ha import run_async
 from control_ledger import ControlLedger
 from control_monitor import ControlMonitor
+from charger_mapping import AcceptedChargerPlan
 
 # Unchanged execution flags are re-saved this often, so their saved_at tracks the last time they were seen to hold
 EXECUTION_STATE_RECONFIRM_MINUTES = 10
@@ -449,6 +450,13 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         self.plan_last_updated_minutes = 0
         self.plan_version = 0
         self.plan_version_content = None
+        # Session only. A restored plan cannot confirm a new charger binding.
+        self.charger_binding_version = 0
+        self.planned_charger_binding_version = 0
+        self.accepted_charger_plan = None
+        self._local_dispatches = {}
+        self._plan_dispatch_versions = {}
+        self._plan_grid_windows = ()
         self.plan_save_pending = False
         self.plugin_system = None
         self.calculate_plan_every = 5
@@ -691,8 +699,11 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         # does not cover octopus_intelligent_slot: Octopus goes on wiring its dispatch sensor there
         # as the record of completed dispatches, and Ohme adds octopus_intelligent_planned_slot (#5413).
         self.car_slot_owner = None
+        self.charger_auto_wired_sensors = {}
         # Cars a charger component is force-holding off: car_n -> end of the hold (UTC, aware). Empty when none
         self.car_force_hold_until = {}
+        self.charger_force_hold_owners = {}
+        self.charger_owned_wiring = {}
         # Cars whose slots Predbat planned this cycle (plan_car_charging), so an export may cancel them
         self.car_planned_by_predbat = set()
         # Cars on a charger whose component has guest charging on: car_n -> the component's log name. Never cancelled
@@ -1564,6 +1575,31 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         if status is not None and self.current_status != status_before:
             self.record_status_under_warning(status, status_extra)
 
+    def charger_window_times(self, start, end):
+        """Keep the plan's elapsed minutes distinct across missing or repeated local hours."""
+        return self.plan_local_stamp(start), self.plan_local_stamp(end)
+
+    def _charger_plan_snapshot(self):
+        """Capture one immutable generation for mapped control, independent of HA and battery plan reuse."""
+        if not self.plan_valid or not self.planned_charger_binding_version:
+            return None
+        # A site import limit can change the car windows after fetch. Check the
+        # underlying tariff over the same final intervals that control accepts.
+        self._plan_grid_windows = self.independent_grid_windows()
+        planned, cancelled = [], []
+        for car, slots in enumerate(self.car_charging_slots[: self.num_cars]):
+            live, held = [], []
+            for slot in slots:
+                start, end = slot["start"], slot["end"]
+                window = self.charger_window_times(start, end)
+                if (start, end) in self.car_cancelled_for_export.get(car, ()):
+                    held.append(window)
+                elif slot["kwh"] > 0 and not slot.get("forecast_only"):
+                    live.append(window)
+            planned.append(tuple(live))
+            cancelled.append(tuple(held))
+        return AcceptedChargerPlan(self.planned_charger_binding_version, tuple(planned), tuple(cancelled))
+
     def plan_once(self, scheduled=True, plan_at=None):
         """
         Refresh input data and recompute the plan if required, without executing it.
@@ -1586,7 +1622,23 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         if plan_at is not None and (plan_at.tzinfo is None or plan_at.utcoffset() is None):
             raise ValueError("plan_once: plan_at must be a timezone-aware datetime, got naive {}".format(plan_at))
 
-        recompute = False
+        # Sensor fetch publishes car slots before the inverter and rate checks. A refusal
+        # or exception must leave mapped chargers on STOP-only control until a fresh plan.
+        self.accepted_charger_plan = None
+        plan = None
+        try:
+            plan = self._plan_once(scheduled, plan_at)
+            return plan
+        finally:
+            if plan is None and self.charger_binding_version:
+                self.plan_valid = False
+
+    def _plan_once(self, scheduled, plan_at):
+        """Run one planning cycle, returning the completed plan or None on refusal."""
+        # Capture before fetching inputs. A binding changed during this run still needs its
+        # own calculation, even if the scheduled callback consumes the replan request first.
+        binding_version = self.charger_binding_version
+        recompute = binding_version != self.planned_charger_binding_version
         self.reset_run_status()
 
         # Until fetch_sensor_data starts, both dispatches and car slots belong to the old clock.
@@ -1667,6 +1719,9 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         # Publish rate data
         self.publish_rate_and_threshold()
         self.publish_rate_overrides()
+        if recompute and self.plan_valid:
+            self.planned_charger_binding_version = binding_version
+        self.accepted_charger_plan = self._charger_plan_snapshot()
 
         return {
             "recomputed": recompute,
@@ -1745,6 +1800,10 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
             return None
         recompute = plan["recomputed"]
 
+        # Unlike a standalone plan_once, this cycle may still refuse execution or fail
+        # during a second calculation. Keep starts suspended until both have finished.
+        accepted = self.accepted_charger_plan
+        self.accepted_charger_plan = None
         # Execute the plan, re-read the inverter first if we had to calculate (as time passes during calculations)
         executed = timed("execute_s", self.execute_once, refetch_inverter=recompute)
         if executed is None:
@@ -1770,6 +1829,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
                 timed("plan_s", self.update_saving_session_plan, recomputed=True)
                 if self.plan_valid:
                     timed("plan_s", self.save_plan_if_changed)
+                accepted = self._charger_plan_snapshot()
                 executed = timed("execute_s", self.execute_once, refetch_inverter=True)
                 if executed is None:
                     return {"recomputed": recompute, "executed": False}
@@ -1779,6 +1839,8 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
 
         bookkeeping = scheduled if scheduled_bookkeeping is None else scheduled_bookkeeping
         timed("execute_s", self._post_run_bookkeeping, status, status_extra, bookkeeping, recompute)
+        if self.plan_valid:
+            self.accepted_charger_plan = accepted
         return {"recomputed": recompute, "executed": True}
 
     def update_savings_totals(self, scheduled):

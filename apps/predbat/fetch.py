@@ -18,6 +18,7 @@ battery temperature, and other sensor inputs. Converts all data to per-minute
 dictionaries for use by the prediction engine.
 """
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from utils import (
     average_temperature_minutes,
@@ -2474,7 +2475,7 @@ class Fetch:
             entities = [entities]
         if len(entities) == 1 and car_n == 0 and self.car_charging_energy:
             return self.car_charging_energy
-        if car_n >= len(entities):
+        if car_n >= len(entities) or not entities[car_n]:
             return None
         days = min(self.max_days_previous, minutes // (24 * 60) + 1)
         return self.minute_data_import_export(days, self.now_utc, entities[car_n], scale=self.car_charging_energy_scale, required_unit="kWh") or None
@@ -2770,14 +2771,85 @@ class Fetch:
             car_postfix = "" if car_n == 0 else "_" + str(car_n)
             self.expose_config("car_charging_manual_soc_kwh" + car_postfix, dp3(self.car_charging_soc[car_n]))
 
+    def record_local_dispatch(self, entity_id, attributes, now, poll_minutes=2):
+        """Commit the supplier observation before the HA write. The mirror can fail or echo an older list."""
+        from octopus import dispatch_slots_signature
+
+        snapshots = self.__dict__.setdefault("_local_dispatches", {})
+        previous = snapshots.get(entity_id, {})
+        observation = deepcopy({key: attributes.get(key) for key in ("planned_dispatches", "completed_dispatches", "current_state", "is_charger", "forecast_dispatches")})
+        if attributes.get("dispatch_fresh") is False:
+            observation["forecast_dispatches"] = observation["planned_dispatches"]
+            observation["planned_dispatches"] = None
+        planned = observation["planned_dispatches"]
+        # Normal poll trimming of a running dispatch does not invalidate an accepted plan.
+        rows = None if planned is None else dispatch_slots_signature([planned], now, include_energy=False)
+        signature = (rows, observation["current_state"], observation["is_charger"])
+        observation["signature"] = signature
+        observation["version"] = previous.get("version", 0) + int(previous.get("signature") != signature)
+        # Two missed supplier polls plus a one-minute scheduler tick. A stopped
+        # component cannot report a failed query, so enforce this at consumption.
+        observation["expires"] = now + timedelta(minutes=2 * poll_minutes + 1)
+        snapshots[entity_id] = observation
+
+    def local_dispatch_snapshot(self, entity_id, now=None):
+        """Return the local observation for this exact sensor, or None for an external integration."""
+        observation = getattr(self, "_local_dispatches", {}).get(entity_id)
+        if observation and observation["planned_dispatches"] is not None and (now or self.now_utc_real) >= observation["expires"]:
+            return dict(observation, forecast_dispatches=observation["planned_dispatches"], planned_dispatches=None, current_state=None)
+        return observation
+
+    def independent_grid_windows(self):
+        """Capture only Predbat-led windows whose entire tariff meets the ceiling without a dispatch."""
+        windows = []
+        if any(version is not None for version in self._plan_dispatch_versions.values()):
+            for car_n in self.car_planned_by_predbat:
+                ceiling = self.car_charging_plan_max_price[car_n]
+                for window in self.car_charging_slots[car_n]:
+                    start, end = window["start"], window["end"]
+                    if ceiling > 0 and end > start and all(not self.io_adjusted.get(m) and self.rate_import_no_io.get(m, float("inf")) <= ceiling for m in range(start, end)):
+                        windows.append((car_n, *self.charger_window_times(start, end)))
+        return tuple(windows)
+
+    def dispatch_plan_current(self, car_n=None, now=None, poll=False):
+        """A poll needs the car's own supplier evidence. Charger starts also depend on the household tariff."""
+        for (source_car, entity_id), version in getattr(self, "_plan_dispatch_versions", {}).items():
+            if poll and source_car != car_n:
+                continue
+            current = self.local_dispatch_snapshot(entity_id, now)
+            if current is None:
+                if version is not None:
+                    return False
+                continue
+            if current["version"] != version:
+                return False
+            if current["planned_dispatches"] is None and (poll or now is None or not any(car_n == car and start <= now < end for car, start, end in self._plan_grid_windows)):
+                return False
+        return True
+
     def car_dispatch_plan(self, entity_id):
-        """Read either spelling from the HA cache. An explicit empty list takes precedence over the other spelling."""
-        if self.get_state_wrapper(entity_id=entity_id) in ("unavailable", "unknown"):
+        """Prefer local dispatch evidence. For an external sensor an explicit empty list beats the other spelling."""
+        local = self.local_dispatch_snapshot(entity_id)
+        if local is not None:
+            return local["planned_dispatches"]
+        if self.get_state_wrapper(entity_id=entity_id) in ("unavailable", "unknown") or self.get_state_wrapper(entity_id=entity_id, attribute="dispatch_fresh") is False:
             return None
         planned = self.get_state_wrapper(entity_id=entity_id, attribute="planned_dispatches")
         if not isinstance(planned, list):
             planned = self.get_state_wrapper(entity_id=entity_id, attribute="plannedDispatches")
         return planned if isinstance(planned, list) else None
+
+    def read_car_dispatches(self, entity_id, save, car_n=0):
+        """Take the plan, history and load forecast from the same local observation when available."""
+        local = self.local_dispatch_snapshot(entity_id)
+        if save:
+            self._plan_dispatch_versions[car_n, entity_id] = local["version"] if local else None
+        if local is not None:
+            return local["planned_dispatches"], local["completed_dispatches"], local["forecast_dispatches"]
+        planned = self.car_dispatch_plan(entity_id)
+        completed = self.get_state_wrapper(entity_id=entity_id, attribute="completed_dispatches") or self.get_state_wrapper(entity_id=entity_id, attribute="completedDispatches")
+        forecast = self.get_state_wrapper(entity_id=entity_id, attribute="forecast_dispatches") if planned is None else None
+        return planned, completed, forecast
 
     def fetch_sensor_data_cars(self, save=True):
         """
@@ -2827,7 +2899,11 @@ class Fetch:
         # Cars whose charging plan came from Octopus Intelligent dispatch slots this cycle - used
         # below to decide which cars get a model-facing charge limit override (#4967)
         iog_slot_cars = []
+        forecasts = {}
+        local_plans = set()
         if save:
+            self._plan_dispatch_versions = {}
+            self._plan_grid_windows = ()
             # Read below once the dispatches are in; none without Octopus Intelligent slots. A compare.py run (save False)
             # keeps this cycle's, as the record is the same whatever the tariff
             self.octopus_cap_idle = None
@@ -2841,6 +2917,7 @@ class Fetch:
 
                 completed = []
                 planned = None
+                forecast = None
                 started = []
                 planned_entity_id = None
                 planned_completed = []
@@ -2855,8 +2932,7 @@ class Fetch:
                         self.log("Warn: Unable to read planned dispatches from octopus_intelligent_slot action for car {}".format(car_n))
                 else:
                     try:
-                        completed = self.get_state_wrapper(entity_id=entity_id, attribute="completed_dispatches") or self.get_state_wrapper(entity_id=entity_id, attribute="completedDispatches")
-                        planned = self.car_dispatch_plan(entity_id)
+                        planned, completed, forecast = self.read_car_dispatches(entity_id, save, car_n)
                         # Not merged into octopus_slots or used for any rate/plan decision yet - read
                         # only for the #4516 Stage 1 diagnostic timeline log below, to observe whether
                         # this is a trustworthy earlier-than-completed confirmation signal before
@@ -2874,8 +2950,7 @@ class Fetch:
                         # completed list: it covers a slot from when it ends until the slot sensor lists
                         # it, and load_octopus_slots() drops whatever of it the slot sensor has by then
                         try:
-                            charger_planned = self.car_dispatch_plan(planned_entity_id)
-                            planned_completed = self.get_state_wrapper(entity_id=planned_entity_id, attribute="completed_dispatches") or self.get_state_wrapper(entity_id=planned_entity_id, attribute="completedDispatches")
+                            charger_planned, planned_completed, forecast = self.read_car_dispatches(planned_entity_id, save, car_n)
                             # Only once both reads have worked, so a failure leaves the slot sensor's plan whole
                             planned = charger_planned
                             planned_completed = planned_completed or []
@@ -2904,19 +2979,24 @@ class Fetch:
                 if completed:
                     self.octopus_slots[car_n] += completed
                 # A partial or malformed plan cannot prove a withdrawal either. Use the normal slot decoder.
-                if planned:
+                if planned or forecast:
                     try:
-                        for slot in planned:
-                            self.decode_octopus_slot(car_n, slot, raw=True, boundaries_only=True)
-                    except (AttributeError, KeyError, TypeError, ValueError):
+                        for slot in planned or forecast:
+                            self.decode_octopus_slot(car_n, slot, raw=True, boundaries_only=True, validate_plan=True)
+                    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
                         self.log("Warn: Invalid planned dispatches for car {}".format(car_n))
                         planned = None
+                        forecast = None
 
                 # None means the plan could not be read. An empty list (including a deliberate exclusion)
                 # can withdraw a hold. Pass the same evidence to this cycle's rates and the later poll.
                 planned_used = self.smart_control_off_slots(planned, bool(planned_entity_id)) if smart_control_off else planned
                 if self.octopus_intelligent_ignore_unplugged and not (self.car_charging_planned[car_n] or self.car_charging_now[car_n]):
                     planned_used = []
+                if planned_used is None and isinstance(forecast, list):
+                    forecasts[car_n] = forecast
+                elif planned_used and self.local_dispatch_snapshot(planned_entity_id or entity_id):
+                    local_plans.add(car_n)
                 # The half hours a planned dispatch has already run in, until the completed list has them (#5520).
                 # After the completed list, which is the record once it arrives, and ahead of the planned one
                 self.octopus_slots[car_n] += self.octopus_held_dispatches(car_n, completed or [], planned_used)
@@ -3036,7 +3116,22 @@ class Fetch:
                     if not entity_id_list[car_n]:
                         continue
                     if not self.octopus_intelligent_ignore_unplugged or self.car_charging_planned[car_n] or self.car_charging_now[car_n]:
-                        self.car_charging_slots[car_n] = self.load_octopus_slots(car_n, self.octopus_slots[car_n], self.octopus_intelligent_consider_full)
+                        # The last complete plan still contributes demand and discharge protection. Keep
+                        # it out of rate_add_io_slots, dynamic confirmation and all charger instructions.
+                        load_slots = forecasts.get(car_n, self.octopus_slots[car_n])
+                        if car_n not in forecasts and self.octopus_slots_planned.get(car_n) is None:
+                            # A synthetic held minute protects the tariff only.
+                            load_slots = [slot for slot in load_slots if not slot.get("held")]
+                        if car_n in forecasts or car_n in local_plans:
+                            # A supplier may trim an active zero-energy row past the rounded planning minute.
+                            load_slots = [dict(slot, supplier_dispatch=True) if slot.get("charge_in_kwh") == 0 and not slot.get("held") else slot for slot in load_slots]
+                        self.car_charging_slots[car_n] = self.load_octopus_slots(car_n, load_slots, self.octopus_intelligent_consider_full)
+                        if car_n in forecasts:
+                            for window in self.car_charging_slots[car_n]:
+                                window.update(forecast_only=True, octopus=False, tariff_rate=True)
+                        elif car_n in local_plans:
+                            for window in self.car_charging_slots[car_n]:
+                                window["supplier_dispatch"] = True
                         if self.car_charging_slots[car_n]:
                             iog_slot_cars.append(car_n)
                             self.log(

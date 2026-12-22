@@ -239,6 +239,125 @@ def test_discovery_assembles_across_sections_and_sources(my_predbat=None):
     return 0
 
 
+def test_discovery_independent_car_slots():
+    """A supplier car and an explicitly mapped charger can coexist. Recheck the effective slots on every read."""
+    from kraken import KrakenAPI
+    from mock_base import CoordinatorHarness
+    from tests import test_hypervolt as hv
+
+    charger = hv._make_component(hypervolt_car_index=1, hypervolt_control=True)
+    base = charger.base
+    base.args["num_cars"] = 2
+    supplier = KrakenAPI(base, provider="edf", account_id="test", auth_method="api_key")
+    supplier.current_tariff = {"tariff_code": "test"}
+    supplier.intelligent_devices = {"ev": {"is_charger": False}}
+    supplier._publish_dispatch_sensors()
+    assert run_async(charger.run(0, True))
+    assert charger.explicit_car_assignment[:2] == (1, hv.V3_ID)
+    registry = CoordinatorHarness(base, {"kraken": supplier, "hypervolt": charger})
+    coordinator = registry.coordinator
+    coordinator.report("kraken", supplier.build_discovery())
+    coordinator.report("hypervolt", charger.build_discovery())
+
+    def conflicts():
+        """Read the same catalogue used by the web page."""
+        return coordinator.catalogue()["observations"]["conflicts"]
+
+    warning = [{"kind": "contested_car_slots", "claimed_by": ["hypervolt", "kraken"]}]
+    before = copy.deepcopy(base.args)
+    calls = list(charger.transport.calls)
+    assert conflicts() == [], "Kraken on Car 0 and Hypervolt on Car 1 are independent"
+    assert base.args == before and charger.transport.calls == calls
+
+    # The supplier can change its wiring between charger polls, with neither report changing.
+    dispatch = base.args["octopus_intelligent_slot"][0]
+    for slots in ([None, dispatch], [], [dispatch, dispatch], [dispatch, None, dispatch], ["binary_sensor.other"]):
+        base.args["octopus_intelligent_slot"] = slots
+        assert conflicts() == warning, slots
+    base.args["octopus_intelligent_slot"] = [dispatch]
+    assert conflicts() == []
+    base.args["car_charging_planned"].reverse()
+    assert conflicts() == warning, "Stale charger wiring"
+    base.args["car_charging_planned"].reverse()
+
+    # Check that a genuine reassignment changes the result even without a new hardware report.
+    charger.car_mapping.value = 0
+    charger.configure_explicit_car(hv.CONTROL_NOW)
+    assert charger.car_mapping.error and conflicts() == warning
+    charger.car_mapping.value = 1
+    charger.configure_explicit_car(hv.CONTROL_NOW)
+    assert conflicts() == []
+
+    # A replacement component must establish its own assignment before the old report is trusted.
+    charger.update_car_order([])
+    charger.configure_explicit_car(hv.CONTROL_NOW)
+    assert conflicts() == warning, "Removed charger"
+    replacement = hv.HypervoltAPI(base, username="test", password="test", hypervolt_car_index=1)
+    replacement.transport = hv._StubTransport([hv._charger(hv.V2_ID)])
+    replacement.component_name = "hypervolt"
+    registry.register("hypervolt", replacement)
+    assert conflicts() == warning, "Restart before validation"
+    replacement.update_car_order(replacement.transport.listed)
+    replacement.configure_explicit_car(hv.CONTROL_NOW)
+    assert replacement.explicit_car_assignment[:2] == (1, hv.V2_ID)
+    assert conflicts() == warning, "The previous hardware is still in the catalogue"
+    run_async(replacement.publish_data())
+    replacement.refresh_discovery()
+    assert conflicts() == []
+    registry.register("hypervolt", hv._make_component())
+    assert conflicts() == warning, "Positional control cannot inherit an explicit assignment"
+    print("PASS: independent supplier and charger slots, overlap, stale wiring and replacement")
+    return 0
+
+
+def test_discovery_mixed_car_slots():
+    """Two supplier slots, two Hypervolt chargers and a Wallbox must all be accounted for, regardless of report order."""
+    from kraken import KrakenAPI
+    from mock_base import CoordinatorHarness
+    from tests import test_hypervolt as hv, test_wallbox as wb
+
+    chargers = hv._make_component([hv._charger(hv.V3_ID), hv._charger(hv.V2_ID)], hypervolt_car_index={hv.V3_ID: 3, hv.V2_ID: 2})
+    base = chargers.base
+    base.args["num_cars"] = 5
+    supplier = KrakenAPI(base, provider="edf", account_id="test", auth_method="api_key")
+    supplier.current_tariff = {"tariff_code": "test"}
+    supplier.intelligent_devices = {"first": {}, "second": {}}
+    supplier._publish_dispatch_sensors()
+    wallbox = wb.WallboxAPI(base, username="test", password="test", wallbox_car_index=4)
+    wallbox.transport = wb._StubTransport()
+    assert run_async(chargers.run(0, True))
+    assert run_async(wallbox.run(0, True))
+    fleet = {"wallbox": wallbox, "hypervolt": chargers, "kraken": supplier}
+    coordinator = CoordinatorHarness(base, fleet).coordinator
+    warning = [{"kind": "contested_car_slots", "claimed_by": sorted(fleet)}]
+    for name, component in fleet.items():
+        coordinator.report(name, component.build_discovery())
+    assert coordinator.assemble()["observations"]["conflicts"] == []
+    base.args["octopus_intelligent_slot"].append("binary_sensor.pending")
+    assert coordinator.assemble()["observations"]["conflicts"] == warning
+    base.args["octopus_intelligent_slot"].pop()
+
+    planned = base.args["car_charging_planned"]
+    planned[2], planned[3] = planned[3], planned[2]
+    assert coordinator.assemble()["observations"]["conflicts"] == warning, "Swapped charger wiring"
+    planned[2], planned[3] = planned[3], planned[2]
+
+    # A partial report, or a changed device behind an unchanged planning sensor, proves too little.
+    report = chargers.build_discovery()
+    report["chargers"].pop()
+    coordinator.report("hypervolt", report)
+    assert coordinator.assemble()["observations"]["conflicts"] == warning
+    coordinator.report("hypervolt", chargers.build_discovery())
+    report = wallbox.build_discovery()
+    report["chargers"][0]["hardware_ids"]["charger_id"] = "202"
+    coordinator.report("wallbox", report)
+    assert coordinator.assemble()["observations"]["conflicts"] == warning
+    coordinator.report("wallbox", wallbox.build_discovery())
+    assert coordinator.assemble()["observations"]["conflicts"] == []
+    print("PASS: multiple chargers and suppliers require complete, matching hardware assignments")
+    return 0
+
+
 def _corpus_coordinator():
     """A fresh Coordinator on a bare MockBase."""
     return Coordinator(MockBase())
@@ -305,5 +424,7 @@ def test_discovery_catalogue_all(my_predbat=None):
     failures = 0
     failures += test_discovery_writes_no_config()
     failures += test_discovery_assembles_across_sections_and_sources()
+    failures += test_discovery_independent_car_slots()
+    failures += test_discovery_mixed_car_slots()
     failures += test_redaction_corpus_withholds_only_credentials_and_emails()
     return failures

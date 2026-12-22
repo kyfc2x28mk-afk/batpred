@@ -19,7 +19,8 @@ import pytz
 from datetime import timedelta, datetime, timezone
 from utils import str2time, dp1, dp2, dp4, givenergy_model_is_hybrid
 from const import GE_CLOUD_STATUS_POLL_MINUTES, GE_CLOUD_STATUS_POLL_MINUTES_ALLOWED, PREDICT_STEP
-from car_charger_control import CarChargerControl, parse_control_setting
+from car_charger_control import CarChargerControl, ChargerControlDeferred, ChargerControlUnsent, parse_control_setting
+from charger_mapping import ChargerCarMapping, gateway_controls_givenergy_ev, mapped_charger_control_tick, raise_charger_car_count
 from predbat_metrics import record_api_call
 import asyncio
 import math
@@ -1119,7 +1120,22 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
     # GivEnergy's cloud applies a write some seconds after accepting it; the GEC and GEE rows wait 10
     WRITE_AND_POLL_SLEEP = 10
 
-    def initialize(self, ge_cloud_direct, api_key, automatic, automatic_evc=False, evc_control=False, inverter_control=True, evc_direct=False, poll_settings=False, status_poll_minutes=None, auth_method=None, token_expires_at=None, token_hash=None):
+    def initialize(
+        self,
+        ge_cloud_direct,
+        api_key,
+        automatic,
+        automatic_evc=False,
+        evc_control=False,
+        inverter_control=True,
+        evc_direct=False,
+        poll_settings=False,
+        status_poll_minutes=None,
+        auth_method=None,
+        token_expires_at=None,
+        token_hash=None,
+        ge_cloud_evc_car_index=None,
+    ):
         """Initialise the GE Cloud Direct component"""
         self.api_key = api_key
         self._init_oauth(auth_method, api_key, token_expires_at if api_key else None, "givenergy_cloud")
@@ -1143,6 +1159,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         # {uuid: time} of the last EV charger status poll and the last command sent, see evc_status_current()
         self.evc_status_polled_at = {}
         self.evc_command_at = {}
+        self.evc_release_retry = {}  # UUID -> (earliest retry, previous delay in minutes)
         # The hold-off on every API call after an HTTP 429 - see RATE_LIMIT_INITIAL_SECONDS
         self.rate_limit_until = None
         self.rate_limit_seconds = 0
@@ -1176,9 +1193,10 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         # chargers into the car planning registers a car and moves num_cars, so it has to
         # be something a user turns on rather than something an upgrade does to them.
         self.automatic_evc = automatic_evc
+        self.car_mapping = ChargerCarMapping(self, "ge_cloud_evc_car_index", ge_cloud_evc_car_index)
         self.evc_control = parse_control_setting(evc_control)
         # Remembering what each charger was last asked to do means a poll that changes nothing
-        # sends nothing - every command goes through async_send_evc_command's retry loop.
+        # sends nothing. Hand-back retries are scheduled separately for each charger.
         self.charger_control_setup("GECloud", "EV charger", EVC_STORAGE_MODULE, EVC_CONTROL_STATE, "evc_control_enabled", control=self.evc_control, switch_prefix="gecloud", control_setting="ge_cloud_evc_control")
         self.register_list = {}
         self.settings = {}
@@ -3443,6 +3461,32 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             return uuid in self.evc_start_skipped and evc_status_key(self.evc_device[uuid].get("status", None)) == "preparing"
         return self.evc_charging_now(uuid)
 
+    def charger_control_start_allowed(self, key, uuid):
+        """Keep a reported EVSE pause unless it is a Predbat stop."""
+        return evc_status_key(self.evc_device[uuid].get("status")) != "suspendedevse" or self.charger_control_state.get(key) is False
+
+    def mapped_evc_start_permitted(self, uuid, car_n):
+        """Recheck the physical binding, supplier, plan and pause before attempting a mapped start."""
+        if (
+            self.charger_control_read_only_now()
+            or not self.charger_control_enabled
+            or self.charger_control_guest
+            or not self.base.plan_valid
+            or getattr(self.base, "prediction_started", False)
+            or not self.car_mapping.current(car_n, uuid, uuid)
+            or not self.car_mapping.fresh()
+            or car_n in self.charger_control_missing_windows
+            or uuid not in self.evc_device_list
+            or not any(car == car_n and key == uuid for car, key, _ in self.car_mapping.assignments)
+            or self.charger_control_octopus_drives_charger(car_n) is True
+            or not self.charger_control_start_allowed(uuid, uuid)
+            or not self.charger_control_connected(uuid)
+        ):
+            return False
+        now = self.now_utc_exact
+        self.charger_control_refresh_windows(now)
+        return self.charger_control_should_charge(car_n, now)
+
     @writes
     async def charger_control_send(self, uuid, charge, car_n):
         """Start the charger inside a planned window, stop it outside one."""
@@ -3454,6 +3498,10 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             self.evc_device[uuid] = await self.async_get_evc_device(uuid, previous_device)
             if self.evc_device[uuid] is not previous_device:
                 self.evc_status_polled_at[uuid] = self.now_utc_exact
+            if self.car_mapping.enabled and not self.evc_status_current(uuid):
+                raise ChargerControlDeferred()
+        if charge and self.car_mapping.enabled and not self.mapped_evc_start_permitted(uuid, car_n):
+            raise ChargerControlDeferred()
         if charge and self.evc_status_current(uuid) and self.evc_charging_now(uuid):
             # GE Cloud rejects start-charge on a charger that is already charging, and a start that
             # keeps failing is never recorded, leaving the charger held as stopped while it charges
@@ -3470,8 +3518,29 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         self.evc_start_skipped.discard(uuid)
         command = EVC_COMMAND_START if charge else EVC_COMMAND_STOP
         self.log("GECloud: Sending {} to EV charger {} for car {}".format(command, self.evc_device[uuid]["serial_number"], car_n))
-        if await self.async_send_evc_command(uuid, command, {}) is None:
+
+        def permitted():
+            """An ordinary command must still be authorised after a storage or OAuth wait."""
+            if not self.charger_control_active or not self.charger_control_enabled or self.charger_control_guest or self.charger_control_read_only_now():
+                return False
+            if not self.car_mapping.enabled:
+                if (car_n, uuid, uuid) not in self.charger_control_assignments() or self.charger_control_octopus_drives_charger(car_n) is True:
+                    return False
+                return not charge or (self.charger_control_refresh_windows(self.now_utc_exact) and self.charger_control_should_charge(car_n, self.now_utc_exact))
+            if charge:
+                return self.mapped_evc_start_permitted(uuid, car_n)
+            if self.charger_control_state.get(uuid) is not False or self.charger_control_held_cars.get(uuid) != car_n:
+                return False
+            return self.car_mapping.current(car_n, uuid, uuid) and self.charger_control_octopus_drives_charger(car_n) is False
+
+        result = await self.async_send_evc_command(uuid, command, {}, start_permitted=permitted)
+        if not result:
             raise EVCCommandFailed("{} was not accepted by EV charger {}".format(command, self.evc_device[uuid]["serial_number"]))
+
+    async def charger_control_forget(self, key):
+        """End only this hold's backoff when ownership ends, including supplier takeover."""
+        self.evc_release_retry.pop(key, None)
+        await super().charger_control_forget(key)
 
     @writes
     async def charger_control_release_one(self, uuid, charge):
@@ -3484,9 +3553,59 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         """
         if charge:
             return
-        self.log("GECloud: Releasing EV charger {}".format(self.evc_device[uuid]["serial_number"]))
-        if await self.async_send_evc_command(uuid, EVC_COMMAND_START, {}) is None:
+        # Disabling control requests hand-back (#5788). It does not grant permission
+        # to start a different charger or to override a supplier that has taken over.
+        control_was_off = not (self.charger_control_active and self.charger_control_enabled)
+
+        def permitted():
+            """Check the original stop and current supplier again at the HTTP boundary."""
+            if control_was_off and self.charger_control_active and self.charger_control_enabled:
+                # The switch came back on during refresh. Let the plan decide next tick.
+                return False
+            if self.charger_control_state.get(uuid) is not False or uuid not in self.evc_device_list:
+                return False
+            if self.car_mapping.enabled:
+                car = self.charger_control_held_cars.get(uuid, self.car_mapping.candidate_cars.get(uuid))
+                return self.car_mapping.present(uuid, uuid) and car is not None and self.charger_control_octopus_drives_charger(car) is False
+            return any(key == uuid and (car is None or self.charger_control_octopus_drives_charger(car) is False) for car, key, _ in self.charger_control_assignments())
+
+        result = await self.async_send_evc_command(uuid, EVC_COMMAND_START, {}, start_permitted=permitted, hand_back=True)
+        if not result:
             raise EVCCommandFailed("the release was not accepted by EV charger {}".format(self.evc_device[uuid]["serial_number"]))
+
+    def explicit_car_sensors(self, key, uuid):
+        """The GivEnergy charger's planning entities, named by its hardware serial."""
+        serial = self.evc_device[uuid]["serial_number"]
+        prefix = f"{self.prefix}_gecloud_{serial}".lower()
+        return {
+            "car_charging_energy": f"sensor.{prefix}_evc_energy_active_import_register",
+            "car_charging_planned": f"binary_sensor.{prefix}_evc_car_connected",
+            "car_charging_plugged": f"binary_sensor.{prefix}_evc_car_plugged",
+            "car_charging_power": f"sensor.{prefix}_evc_power_active_import",
+            "car_charging_now": f"sensor.{prefix}_evc_power_active_import",
+        }
+
+    def charger_inventory(self):
+        """Resolve live control handles and the account inventory for assignment checks."""
+        listed_ids = {str(self.evc_device.get(uuid, {}).get("serial_number") or f"unread:{uuid}") for uuid in self.evc_device_list}
+        devices = [(str(self.evc_device[uuid]["serial_number"]), uuid, uuid) for uuid in self.controlled_evc_devices()]
+        return devices, listed_ids
+
+    async def mapped_evc_tick(self, now):
+        """Select chargers by serial and retain their Cloud UUIDs as ownership keys."""
+        await mapped_charger_control_tick(self, now, "ge_cloud_automatic_evc", self.automatic_evc, *self.charger_inventory(), self.explicit_car_sensors)
+
+    def charger_control_stop_observed(self, uuid):
+        """An explicit pause reported by the charger can settle a lost reply."""
+        return self.evc_status_current(uuid) and evc_status_key(self.evc_device[uuid].get("status")) == "suspendedevse"
+
+    def charger_control_stop_needed(self, uuid):
+        """End an open session or one Predbat started after the last poll; leave an EVSE pause alone."""
+        if not self.car_mapping.enabled:
+            return True
+        if self.evc_status_current(uuid):
+            return evc_status_key(self.evc_device[uuid].get("status")) in ("charging", "suspendedev")
+        return self.charger_control_state.get(uuid) is True and uuid not in self.evc_start_skipped and uuid not in self.charger_control_unconfirmed
 
     async def async_automatic_config_evc(self):
         """Wire the EV chargers into Predbat's car charging inputs.
@@ -3504,6 +3623,8 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         unplug (see evc_car_plugged()); car_charging_power is display-only and drives the web power flow diagram. Both go through set_arg_auto so an apps.yaml entry that auto-discovery is
         about to override is logged rather than silently discarded.
         """
+        if self.car_mapping.enabled or gateway_controls_givenergy_ev(self.base):
+            return
         energy_entities = []
         power_entities = []
         connected_entities = []
@@ -3528,22 +3649,21 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         # Only ever raised, never lowered, as ohme and octopus do with the same setting -
         # another component may already have registered cars of its own that are not this
         # charger, and shrinking the count would drop them off the plan.
-        if self.get_arg("num_cars", 0) < len(energy_entities):
-            self.set_arg("num_cars", len(energy_entities))
+        raise_charger_car_count(self, len(energy_entities))
 
         self.log("GECloud: Setting car_charging_energy to {}".format(energy_entities))
-        self.set_arg_auto("car_charging_energy", energy_entities)
+        self.charger_control_set_positional_arg("car_charging_energy", energy_entities)
         self.log("GECloud: Setting car_charging_planned to {}".format(connected_entities))
-        self.set_arg_auto("car_charging_planned", connected_entities)
+        self.charger_control_set_positional_arg("car_charging_planned", connected_entities)
         # The cable alone, for the manual car SoC's reset on unplug - unavailable while the charger is offline
         self.log("GECloud: Setting car_charging_plugged to {}".format(plugged_entities))
-        self.set_arg_auto("car_charging_plugged", plugged_entities)
+        self.charger_control_set_positional_arg("car_charging_plugged", plugged_entities)
         self.log("GECloud: Setting car_charging_power to {}".format(power_entities))
-        self.set_arg_auto("car_charging_power", power_entities)
+        self.charger_control_set_positional_arg("car_charging_power", power_entities)
         # The same import power is the evidence the car is charging, as for Ohme, Zappi, Wallbox and Hypervolt: it holds the
         # battery for a car seen charging even when Predbat does not plan or start the charger. A user's own sensor wins.
         self.log("GECloud: Setting car_charging_now to {}".format(power_entities))
-        self.set_arg_auto("car_charging_now", power_entities, overwrite=False)
+        self.charger_control_set_positional_arg("car_charging_now", power_entities, overwrite=False)
 
     def select_poll_devices(self, devices):
         """
@@ -3598,7 +3718,11 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             self.ems_slot_warned.clear()
         self.register_entity_map = {entity_id: entry for entity_id, entry in self.register_entity_map.items() if entry.get("device") in device_list}
         for uuid in set(self.evc_device_list) - set(evc_device_list):
-            for store in (self.evc_device, self.evc_data, self.evc_sessions, self.charger_control_state, self.evc_status_polled_at, self.evc_command_at):
+            # A missing device cannot acknowledge hand-back. Keep its stop tied to the original UUID.
+            if self.charger_control_state.get(uuid) is True:
+                self.charger_control_state.pop(uuid)
+                self.charger_control_held_cars.pop(uuid, None)
+            for store in (self.evc_device, self.evc_data, self.evc_sessions, self.evc_status_polled_at, self.evc_command_at):
                 store.pop(uuid, None)
 
         self.devices_dict = devices
@@ -3818,12 +3942,13 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         # clock rather than with the status poll, which can be up to 30 minutes apart (#6471)
         if first or devices_changed or self.charger_tick_due():
             self.last_charger_tick = self.now_utc_exact
+            evc_transport_conflict = gateway_controls_givenergy_ev(self.base)
             if self.charger_control_active:
                 # Published only when control could actually act on it - a switch reading
                 # "on" for a feature that cannot run would be a lie
                 self.dashboard_item(
                     "switch.{}_gecloud_evc_control".format(self.prefix),
-                    state="on" if self.charger_control_enabled else "off",
+                    state="on" if self.charger_control_enabled and not evc_transport_conflict else "off",
                     attributes={"friendly_name": "EV Charger Control", "icon": "mdi:ev-station"},
                     app="gecloud",
                 )
@@ -3831,7 +3956,19 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             try:
                 # Every cycle, whether or not control is on: with ge_cloud_evc_control since turned off,
                 # a charger an earlier session stopped is still released (#5788)
-                await self.charger_control_tick(self.now_utc_exact)
+                if evc_transport_conflict:
+                    # A transient read failure at startup must not leave Gateway waiting forever.
+                    if not first and not self.charger_control_loaded:
+                        await self.charger_control_load_enabled()
+                    if (self.charger_control_active or self.charger_control_state) and not getattr(self, "evc_transport_conflict_warned", False):
+                        self.log("GECloud: Warn: Cloud EV commands are suspended while Gateway EV control is configured. Turn off Gateway EV control to allow Cloud hand-back.")
+                        self.evc_transport_conflict_warned = True
+                elif self.car_mapping.enabled:
+                    self.evc_transport_conflict_warned = False
+                    await self.mapped_evc_tick(self.now_utc_exact)
+                else:
+                    self.evc_transport_conflict_warned = False
+                    await self.charger_control_tick(self.now_utc_exact)
             except EVCCommandFailed as exc:
                 # Already logged as an error by async_send_evc_command; nothing is recorded as
                 # done, so the next cycle tries again - for a release, that is what stops a
@@ -3959,12 +4096,36 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         return True
 
     @writes
-    async def async_send_evc_command(self, uuid, command, params):
-        """
-        Send a command to the EVC
-        """
+    async def async_send_evc_command(self, uuid, command, params, *, start_permitted=None, hand_back=False):
+        """Send an EVC command. A refused hand-back must not sleep in front of another car's stop."""
+        if hand_back:
+            retry_at, delay = self.evc_release_retry.get(uuid, (None, 0))
+            if retry_at is not None and self.now_utc_exact < retry_at:
+                raise ChargerControlDeferred()
         data = None
+        ambiguous = False
+        held = self.charger_control_state.get(uuid) is False
+        owner = self.charger_control_held_cars.get(uuid)
+
+        def permitted():
+            """Recheck the route and original owner after storage, authentication and retry waits."""
+            if gateway_controls_givenergy_ev(self.base) or getattr(self, "api_stop", False) is True:
+                return False
+            if start_permitted is not None and self.charger_control_save_pending:
+                return False
+            if held and (self.charger_control_state.get(uuid) is not False or self.charger_control_held_cars.get(uuid) != owner):
+                return False
+            return start_permitted is None or start_permitted()
+
         for retry in range(RETRIES):
+            if not permitted():
+                if start_permitted is None:
+                    return None
+                if ambiguous:
+                    raise ChargerControlDeferred()
+                raise ChargerControlUnsent()
+            if hand_back:
+                self.log("GECloud: Releasing EV charger {}".format(self.evc_device[uuid]["serial_number"]))
             try:
                 data = await self.async_get_inverter_data(
                     GE_API_EVC_SEND_COMMAND,
@@ -3972,6 +4133,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
                     command=command,
                     post=True,
                     datain=params,
+                    _evc_permitted=permitted,
                 )
             except GECloudRateLimited:
                 # Not retried each charger tick for the rest of the hold - see charger_control_fatal_errors
@@ -3979,13 +4141,30 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             except GECloudTerminalError as e:
                 if not e.quiet:
                     self.log("GECloud: Error: EVC command {} was rejected: {} (code {})".format(command, e.message, e.code))
-                return None
-            if data and "success" in data:
-                if not data["success"]:
-                    data = None
-            if data:
+                data = None
+                break
+            if data is None or (isinstance(data, dict) and data.get("success") is False and data.get("value") in (-1, -6)):
+                ambiguous = True
+            if data and "success" in data and not data["success"]:
+                data = None
+            if data or hand_back or (start_permitted is not None and self.api_auth_failed):
+                # The HTTP helper already allows one OAuth refresh. A refusal after
+                # that must not start another series of authentication attempts.
                 break
             await asyncio.sleep(RETRY_FACTOR * (retry + 1))
+        if data:
+            self.evc_release_retry.pop(uuid, None)
+        elif hand_back:
+            if not permitted():
+                raise ChargerControlDeferred()
+            delay = min(60, delay * 2 or CHARGER_TICK_MINUTES)
+            self.evc_release_retry[uuid] = (self.now_utc_exact + timedelta(minutes=delay), delay)
+            outcome = "unconfirmed" if ambiguous else "refused"
+            self.log("GECloud: Warn: EV hand-back {} for {}. Stop retained. Check charger and access. Retry in at least {} minutes.".format(outcome, self.evc_device[uuid]["serial_number"], delay))
+            raise ChargerControlDeferred()
+        if not data and start_permitted is not None and not ambiguous and command == EVC_COMMAND_STOP:
+            self.log("Warn: GECloud: charger did not accept the stop")
+            raise ChargerControlUnsent()
         if data is None:
             self.log("GECloud: Error: Failed to send EVC command {}, params {}".format(command, params))
         elif data:
@@ -5264,7 +5443,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         self.rate_limit_reported = False
         self.rate_limit_allowance = False
 
-    async def async_get_inverter_data(self, endpoint, serial="", setting_id="", post=False, datain=None, uuid="", meter_ids="", start_time="", end_time="", command="", measurands="", _retried_oauth=False):
+    async def async_get_inverter_data(self, endpoint, serial="", setting_id="", post=False, datain=None, uuid="", meter_ids="", start_time="", end_time="", command="", measurands="", _retried_oauth=False, _evc_permitted=None):
         """
         Basic API call to GE Cloud
         """
@@ -5299,6 +5478,9 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
         try:
             async with self.http_session(timeout=timeout) as session:
                 if post:
+                    # Token refresh and a 401 retry can both yield after the EV control decision.
+                    if _evc_permitted is not None and not _evc_permitted():
+                        return {}
                     if datain:
                         async with session.post(url, headers=headers, json=datain) as response:
                             status = response.status
@@ -5379,7 +5561,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin):
             record_api_call("givenergy", False, "auth_error")
             if oauth:
                 if status == 401 and not _retried_oauth and await self.handle_oauth_401():
-                    return await self.async_get_inverter_data(endpoint, serial, setting_id, post, datain, uuid, meter_ids, start_time, end_time, command, measurands, _retried_oauth=True)
+                    return await self.async_get_inverter_data(endpoint, serial, setting_id, post, datain, uuid, meter_ids, start_time, end_time, command, measurands, _retried_oauth=True, _evc_permitted=_evc_permitted)
                 self.log(f"GECloud: Warn: GivEnergy partner connection was denied for {path} (HTTP {status})")
                 return {}
             self.log("GECloud: Warn: API access denied from {}, response code {} — check your GivEnergy API key; a GivEnergy Premium subscription may now be required for API access".format(path, status))

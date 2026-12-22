@@ -1275,6 +1275,9 @@ class Plan:
             # Keep the sensor edge above, but wait for this half hour's plan before confirming it.
             if minute // 30 > self.minutes_now // 30 and self.octopus_slots_planned.get(car_n):
                 continue
+            # A supplier update can also invalidate a future start within this half hour.
+            if not self.dispatch_plan_current(car_n, now, poll=True):
+                continue
             if self.dynamic_load_car_target(car_n, minute, now) != self.dynamic_load_car_cancelled.get(car_n, False):
                 due = True
         # The poll starts the grace clock and confirms half hours too

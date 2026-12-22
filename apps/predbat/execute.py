@@ -1371,9 +1371,15 @@ class Execute:
                         car_hold = True
                     elif self.car_charging_slots[car_n]:
                         window = self.car_charging_slots[car_n][0]
+                        minute = self.minutes_now
+                        if window.get("forecast_only") or window.get("supplier_dispatch"):
+                            # A local dispatch is trimmed on the supplier clock, which can be
+                            # several minutes ahead of this cycle's rounded prediction step.
+                            minute = self.dynamic_load_car_minute(self.now_utc_real)
+                            window = next((item for item in self.car_charging_slots[car_n] if item["start"] <= minute < item["end"]), window)
                         if self.car_charging_soc[car_n] >= self.car_charging_limit[car_n]:
                             self.log("Car {} is already charged, ignoring additional charging slot from {} - {}".format(car_n, self.time_abs_str(window["start"]), self.time_abs_str(window["end"])))
-                        elif self.minutes_now >= window["start"] and self.minutes_now < window["end"] and window.get("kwh", 0) > 0 and (window["start"], window["end"]) not in self.car_cancelled_for_export.get(car_n, []):
+                        elif window["start"] <= minute < window["end"] and window.get("kwh", 0) > 0 and (window["start"], window["end"]) not in self.car_cancelled_for_export.get(car_n, []):
                             self.log("Car charging from battery is off, next slot for car {} is {} - {}".format(car_n, self.time_abs_str(window["start"]), self.time_abs_str(window["end"])))
                             car_hold = True
                     if car_hold:

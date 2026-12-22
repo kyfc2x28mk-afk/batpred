@@ -399,6 +399,43 @@ def _scenario_plan_once_failures(my_predbat):
     return failed
 
 
+def _scenario_refused_charger_plan(my_predbat):
+    """The car slot may already show cheap before an invalid price or inverter rejects the plan."""
+    from charger_mapping import ChargerCarMapping
+
+    failed = 0
+    with ExitStack() as stack:
+        for attr, value in (("charger_binding_version", 1), ("planned_charger_binding_version", 1), ("charger_owned_wiring", {}), ("prediction_started", False), ("accepted_charger_plan", None)):
+            stack.enter_context(patch.object(my_predbat, attr, value, create=True))
+        mapping = ChargerCarMapping(SimpleNamespace(base=my_predbat), "hypervolt_car_index", 1)
+        mapping.assignments = [(1, "peer", None)]
+        mapping.version = 1
+        my_predbat.plan_valid = True
+        my_predbat.plan_last_updated = my_predbat.now_utc
+        failed = _check(failed, not mapping.fresh(), "restored battery plan alone cannot accept a mapped plan")
+        my_predbat.accepted_charger_plan = my_predbat._charger_plan_snapshot()
+        mocks = _patch_pipeline(my_predbat, stack)
+        for fault in ("inverter", "rates", "interrupt"):
+            failed = _check(failed, mapping.fresh(), "previous plan permits mapped control")
+            mocks["fetch_inverter_data"].return_value = fault != "inverter"
+            mocks["fetch_inverter_data"].side_effect = OSError("interrupted") if fault == "interrupt" else None
+            my_predbat.rate_min, my_predbat.rate_max = (0, 0) if fault == "rates" else (5, 30)
+            try:
+                refused = my_predbat.plan_once() is None
+            except OSError as exc:
+                refused = fault == "interrupt" and str(exc) == "interrupted"
+            failed = _check(failed, refused and not mapping.fresh(), f"{fault} cannot authorise a mapped charge")
+            failed = _check(failed, not my_predbat.plan_valid and my_predbat.accepted_charger_plan is None, f"{fault} invalidates the plan and its mapped starts")
+            mocks["fetch_inverter_data"].return_value = True
+            mocks["fetch_inverter_data"].side_effect = None
+            my_predbat.rate_min, my_predbat.rate_max = 5, 30
+            recovered = my_predbat.plan_once()
+            failed = _check(failed, recovered["recomputed"] and mapping.fresh(), "successful plan restores mapped control")
+            cached = my_predbat.plan_once()
+            failed = _check(failed, not cached["recomputed"] and mapping.fresh(), "healthy reuse retains mapped control")
+    return failed
+
+
 def _scenario_execute_once(my_predbat):
     """execute_once refetches inverter data when asked, skips when not, and returns None on fetch failure."""
     failed = 0
@@ -878,6 +915,7 @@ def test_plan_execute_split(my_predbat):
         failed += _scenario_plan_once_publishes_rate_overrides(my_predbat)
         failed += _scenario_plan_once_unscheduled_forces(my_predbat)
         failed += _scenario_plan_once_failures(my_predbat)
+        failed += _scenario_refused_charger_plan(my_predbat)
         failed += _scenario_execute_once(my_predbat)
         failed += _scenario_plan_version_bump(my_predbat)
         failed += _scenario_plan_version_persistence(my_predbat)

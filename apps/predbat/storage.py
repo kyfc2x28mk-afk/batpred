@@ -18,9 +18,11 @@ Files are stored under config_root/cache/ as:
   {module}_{filename}.meta    — JSON sidecar with format, expiry, module, created
 """
 
+import asyncio
 import json
 import os
 import re
+import tempfile
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 
@@ -217,6 +219,48 @@ class StorageBase(ABC):
         return await self.load(module, filename)
 
 
+def _unique_fields(pairs):
+    """Never let a later duplicate silently cancel a pause or enable control."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate ownership field")
+    return result
+
+
+class _OwnershipLoader(yaml.SafeLoader):
+    """Reject ambiguous mappings without changing the loader for ordinary caches."""
+
+    def construct_mapping(self, node, deep=False):
+        """Check nested mappings too, including per-device holds."""
+        return _unique_fields(self.construct_pairs(node, deep=deep))
+
+
+def _sync_directory(path):
+    """Make a completed rename durable before the caller can send a command."""
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))  # cspell:ignore RDONLY
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+async def _replace_ownership(path, text):
+    """Flush a private sibling first. Only the owning task can publish it, never a cancelled worker."""
+    directory = os.path.dirname(path)
+    descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".hypervolt-")
+    os.close(descriptor)
+    try:
+        async with aiofiles.open(temporary, "w") as stream:
+            await stream.write(text)
+            await stream.flush()
+            await asyncio.to_thread(os.fsync, stream.fileno())
+        os.replace(temporary, path)
+        await asyncio.to_thread(_sync_directory, directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 class StorageLocalFiles(StorageBase):
     """Local filesystem storage backend.
 
@@ -231,6 +275,7 @@ class StorageLocalFiles(StorageBase):
             config_root: Root configuration directory path
             log: Logging function
         """
+        self.loaded_vetoes = {}
         self.cache_path = os.path.join(config_root, "cache")
         self.debug_path = os.path.join(config_root, "debug")
         self.log = log
@@ -245,6 +290,77 @@ class StorageLocalFiles(StorageBase):
         """Return the full path for the metadata sidecar."""
         return os.path.join(self.cache_path, "{}_{}.meta".format(_safe_name(module), _safe_name(filename)))
 
+    async def _read_vetoes(self, path):
+        """An outstanding recovery file can only add restrictions."""
+        try:
+            async with aiofiles.open(path, "r") as stream:
+                values = json.loads(await stream.read(), object_pairs_hook=_unique_fields)
+        except FileNotFoundError:
+            return {}
+        if not isinstance(values, dict) or not values or any(not key.strip() or action not in ("pause", "stop", "disable") or (key == "control") != (action == "disable") for key, action in values.items()):
+            raise ValueError("invalid ownership recovery file")
+        return values
+
+    async def _save_ownership(self, filename, data):
+        """The non-expiring format descriptor is immutable. YAML alone commits a generation."""
+        path = self._data_path("hypervolt", "control_state", "yaml")
+        meta = self._meta_path("hypervolt", "control_state")
+        veto = path[:-5] + ".veto"
+        try:
+            if filename == "control_veto":
+                # While the original pair cannot be read, never replace it with an empty ledger.
+                items = await self._read_vetoes(veto)
+                for key, action in data.items():
+                    if items.get(key) != "pause":
+                        items[key] = action
+                await _replace_ownership(veto, json.dumps(items))
+                return True
+            # A pending restriction must be read and reconciled by the controller before it can be retired.
+            if await self._read_vetoes(veto) != self.loaded_vetoes:
+                raise ValueError("unreconciled Hypervolt restriction")
+            text = yaml.safe_dump(data)
+            if not os.path.exists(meta):
+                if os.path.exists(path):
+                    raise ValueError("missing ownership metadata")
+                descriptor = {"format": "yaml", "expiry": None, "module": "hypervolt", "created": datetime.now(timezone.utc).isoformat()}
+                # An interrupted first creation leaves only metadata, never a usable empty state.
+                await _replace_ownership(meta, json.dumps(descriptor))
+            await _replace_ownership(path, text)
+            if self.loaded_vetoes:
+                os.unlink(veto)
+                self.loaded_vetoes = {}
+                await asyncio.to_thread(_sync_directory, self.cache_path)
+            return True
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            self.log("Storage: Error: Hypervolt ownership commit failed ({})".format(type(exc).__name__))
+            return False
+
+    async def _load_ownership(self):
+        """Absence is never an empty ledger. Reject damage before any state reaches the controller."""
+        meta = self._meta_path("hypervolt", "control_state")
+        path = self._data_path("hypervolt", "control_state", "yaml")
+        try:
+            async with aiofiles.open(meta, "r") as stream:
+                descriptor = json.loads(await stream.read(), object_pairs_hook=_unique_fields)
+        except FileNotFoundError:
+            if not os.path.exists(path):
+                return None
+            raise
+        if not isinstance(descriptor, dict) or descriptor.get("module") != "hypervolt" or descriptor.get("format") != "yaml" or descriptor.get("expiry", False) is not None:
+            raise ValueError("invalid ownership metadata")
+        created = descriptor.get("created")
+        if not isinstance(created, str) or datetime.fromisoformat(created).tzinfo is None:
+            raise ValueError("invalid ownership timestamp")
+        async with aiofiles.open(path, "r") as stream:
+            state = yaml.load(await stream.read(), Loader=_OwnershipLoader)
+        if not isinstance(state, dict) or not isinstance(state.get("control_enabled"), bool) or not isinstance(state.get("released"), list) or "_veto" in state:
+            raise ValueError("incomplete ownership record")
+        vetoes = await self._read_vetoes(path[:-5] + ".veto")
+        self.loaded_vetoes = vetoes
+        if vetoes:
+            state["_veto"] = vetoes
+        return state
+
     async def save(self, module, filename, data, format="yaml", expiry=None, indent=None):
         """Save data to disk with a JSON metadata sidecar.
 
@@ -258,6 +374,9 @@ class StorageLocalFiles(StorageBase):
         Returns:
             True on success, False on failure
         """
+        if module == "hypervolt" and filename in ("control_state", "control_veto"):
+            return await self._save_ownership(filename, data)
+
         if format not in STORAGE_FORMATS:
             self.log("Storage: Warn: Unknown format '{}' for {}/{}, defaulting to yaml".format(format, module, filename))
             format = "yaml"
@@ -320,6 +439,9 @@ class StorageLocalFiles(StorageBase):
         Returns:
             Deserialised data, or None if missing or expired
         """
+        if module == "hypervolt" and filename == "control_state":
+            return await self._load_ownership()
+
         meta_path = self._meta_path(module, filename)
 
         if not os.path.exists(meta_path):
@@ -407,7 +529,7 @@ class StorageLocalFiles(StorageBase):
 
         now = datetime.now(timezone.utc)
         for entry in os.scandir(self.cache_path):
-            if not entry.name.endswith(".meta"):
+            if not entry.name.endswith(".meta") or entry.name == "hypervolt_control_state.meta":
                 continue
 
             meta_path = entry.path

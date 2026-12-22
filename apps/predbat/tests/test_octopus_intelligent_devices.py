@@ -562,7 +562,7 @@ async def test_octopus_intelligent_devices(my_predbat):
     - Test 4: delta field used as fallback when energyAddedKwh absent (backwards compat)
     - Test 5: Future planned dispatch is kept in planned list
     - Test 6: Completed dispatches are parsed correctly
-    - Test 7: Planned dispatch with missing start/end is skipped
+    - Test 7: A dispatch missing start/end makes the whole planned list unusable
     - Test 8: In-progress flex dispatch not promoted to completed but trimmed to remainder (issue #4114)
     - Test 9: Future flex dispatch is left untrimmed in planned
     - Test 10: async_update_intelligent_devices prunes a device no longer returned as LIVE
@@ -886,9 +886,9 @@ async def test_octopus_intelligent_devices(my_predbat):
         failed += 1
 
     # ------------------------------------------------------------------
-    # Test 7: Planned dispatch with missing start/end is skipped
+    # Test 7: A malformed list must not seed a later in-progress recovery.
     # ------------------------------------------------------------------
-    print("\n*** Test 7: Planned dispatch with missing start/end is skipped ***")
+    print("\n*** Test 7: Partial planned dispatch list is rejected ***")
     api = make_api()
 
     dispatch_data_missing = {
@@ -919,10 +919,10 @@ async def test_octopus_intelligent_devices(my_predbat):
 
     if "device-abc" in result:
         planned = result["device-abc"].get("planned_dispatches", [])
-        if len(planned) == 1:
-            print("PASS: Dispatch missing start/end correctly skipped, valid dispatch kept")
+        if not planned and "device-abc" in api._unavailable_dispatch_plans:
+            print("PASS: Partial dispatch list rejected without retaining a fragment")
         else:
-            print(f"ERROR: Expected 1 valid planned dispatch, got {len(planned)}")
+            print(f"ERROR: Expected an unavailable plan with no recovered rows, got {planned}")
             failed += 1
     else:
         print("ERROR: device-abc not found in result")
@@ -1319,6 +1319,16 @@ async def test_octopus_intelligent_devices(my_predbat):
     else:
         print("PASS: Planned dispatches returned as null keep the last known ones - ended dropped, running re-trimmed, completed still taken")
 
+    # The cache above remains useful for recovery, but cannot establish a new discount.
+    api.intelligent_devices = result
+    api.dashboard_item = MagicMock()
+    api.publish_smart_control_switch = MagicMock()
+    await api.async_intelligent_update_sensor("test-account")
+    sensor = api.dashboard_item.call_args_list[0].kwargs["attributes"]
+    if sensor.get("planned_dispatches") != known_planned or sensor.get("dispatch_fresh") is not False or sensor.get("current_state") is not None or not sensor.get("completed_dispatches"):
+        print("ERROR: Failed query lost the forecast, republished stale evidence or lost completed dispatches")
+        failed += 1
+
     # With no smart charge in progress - an empty list while one is, Octopus re-planning, is Test 16's
     dispatch_answer["flexPlannedDispatches"] = []
     dispatch_answer["devices"] = [{"id": "device-abc", "status": {"currentState": "SMART_CONTROL_CAPABLE"}}]
@@ -1331,6 +1341,14 @@ async def test_octopus_intelligent_devices(my_predbat):
         failed += 1
     else:
         print("PASS: An empty planned list from Octopus still clears the planned dispatches")
+
+    api.intelligent_devices = result
+    api.dashboard_item = MagicMock()
+    api.publish_smart_control_switch = MagicMock()
+    await api.async_intelligent_update_sensor("test-account")
+    if api.dashboard_item.call_args_list[0].kwargs["attributes"].get("planned_dispatches") != []:
+        print("ERROR: Successful empty dispatches must reach the planner")
+        failed += 1
 
     if failed == 0:
         print("\n**** All Octopus intelligent devices tests PASSED ****")

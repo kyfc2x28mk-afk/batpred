@@ -39,7 +39,8 @@ from coordinator import charger_with_stub_car
 from mock_base import MockBase
 from predbat_metrics import record_api_call
 from utils import CAR_PLAN_TIME_FORMAT
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, ChargerControlDeferred, ChargerControlUnsent, parse_control_setting
+from charger_mapping import ChargerCarMapping, mapped_charger_control_tick, raise_charger_car_count
 
 WALLBOX_AUTH_URL = "https://user-api.wall-box.com/"
 WALLBOX_API_URL = "https://api.wall-box.com/"
@@ -521,9 +522,10 @@ class WallboxAPI(ComponentBase, CarChargerControl):
     on its own - and force_schedule_pending, the same for a force hold's hand-back.
     """
 
-    def initialize(self, username, password, automatic=True, wallbox_control=False, poll_seconds=120):
+    def initialize(self, username, password, automatic=True, wallbox_control=False, poll_seconds=120, wallbox_car_index=None):
         """Set up component state and the transport."""
         self.automatic = automatic
+        self.car_mapping = ChargerCarMapping(self, "wallbox_car_index", wallbox_car_index)
         self.wallbox_control = parse_control_setting(wallbox_control)
         self.charger_control_setup("wallbox", "Wallbox", WALLBOX_STORAGE_MODULE, WALLBOX_CONTROL_STATE, "control_enabled", control=self.wallbox_control, switch_prefix="wallbox", control_setting="wallbox_control")
         # ComponentBase.start() calls run() every 60 seconds, so the interval is a whole number of those
@@ -648,18 +650,28 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         power_entities = ["sensor.{}_power".format(prefix) for prefix in prefixes]
 
         self.log("Info: wallbox: setting car_charging_energy to {}".format(energy_entities))
-        self.set_arg_auto("car_charging_energy", energy_entities)
+        self.charger_control_set_positional_arg("car_charging_energy", energy_entities)
         self.log("Info: wallbox: setting car_charging_planned to {}".format(planned_entities))
-        self.set_arg_auto("car_charging_planned", planned_entities)
+        self.charger_control_set_positional_arg("car_charging_planned", planned_entities)
         # The cable alone, for the manual car SoC's reset on unplug - unavailable when the charger reports nothing useful
         self.log("Info: wallbox: setting car_charging_plugged to {}".format(plugged_entities))
-        self.set_arg_auto("car_charging_plugged", plugged_entities)
+        self.charger_control_set_positional_arg("car_charging_plugged", plugged_entities)
         self.log("Info: wallbox: setting car_charging_power and car_charging_now to {}".format(power_entities))
-        self.set_arg_auto("car_charging_power", power_entities)
-        self.set_arg_auto("car_charging_now", power_entities, overwrite=False)
-        if _to_int(self.get_arg("num_cars", 0), 0) < len(self.car_order):
+        self.charger_control_set_positional_arg("car_charging_power", power_entities)
+        self.charger_control_set_positional_arg("car_charging_now", power_entities, overwrite=False)
+        if raise_charger_car_count(self, len(self.car_order)):
             self.log("Info: wallbox: setting num_cars to {}".format(len(self.car_order)))
-            self.set_arg("num_cars", len(self.car_order))
+
+    def explicit_car_sensors(self, key, charger):
+        """Map this Wallbox's published telemetry into the selected car's inputs."""
+        prefix = self.entity_prefix(charger)
+        return {
+            "car_charging_energy": f"sensor.{prefix}_session_energy",
+            "car_charging_planned": f"binary_sensor.{prefix}_connected",
+            "car_charging_plugged": f"binary_sensor.{prefix}_plugged",
+            "car_charging_power": f"sensor.{prefix}_power",
+            "car_charging_now": f"sensor.{prefix}_power",
+        }
 
     async def run(self, seconds, first):
         """Process queued control events, then poll and publish."""
@@ -726,6 +738,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         if not self.charger_ids:
             if first:
                 self.log("Warn: wallbox: signed in but no chargers were found on the account")
+            if self.car_mapping.enabled:
+                await self.control_tick(self.now_utc_exact)
             return True
 
         chargers = {}
@@ -747,7 +761,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         self.chargers = chargers
         self.stale_ids = stale_ids
         await self.publish_data()
-        if self.automatic and self._auto_configured_order != self.car_order:
+        if not self.car_mapping.enabled and self.automatic and self._auto_configured_order != self.car_order:
             # Once per car order: at start-up, and again only when a charger is added
             self.automatic_config()
             self._auto_configured_order = list(self.car_order)
@@ -876,6 +890,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
     @writes
     async def switch_event_handler(self, entity_id, service):
         """Pause/resume or lock/unlock in response to a charger switch."""
+        if self.car_mapping.blocked():
+            return
         if await self.charger_control_guest_event(entity_id, service):
             return
         if service not in ("turn_on", "turn_off"):
@@ -908,6 +924,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
     @writes
     async def number_event_handler(self, entity_id, value):
         """Set the maximum charging current, clamped to what the charger allows."""
+        if self.car_mapping.blocked():
+            return
         if not entity_id.endswith("_max_charging_current"):
             return
         charger = self.charger_for_entity(entity_id)
@@ -926,6 +944,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
     @writes
     async def select_event_handler(self, entity_id, value):
         """Set the Eco-Smart mode on a charger that supports it."""
+        if self.car_mapping.blocked():
+            return
         if not entity_id.endswith("_eco_smart") or value not in ECO_SMART_OPTIONS:
             return
         charger = self.charger_for_entity(entity_id)
@@ -949,6 +969,12 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         self.charger_control_active = True
         self.log("Info: wallbox: Predbat-led charge control enabled")
 
+    def charger_inventory(self):
+        """Resolve live control handles and the account inventory for assignment checks."""
+        devices = [(key, key, charger) for key, charger in self.charger_control_chargers()]
+        listed_ids = {str(charger_id) for charger_id in self.charger_ids}
+        return devices, listed_ids
+
     async def control_tick(self, now):
         """Run one cycle of the shared charge control, reporting a refused or failed command rather than failing the poll.
 
@@ -957,7 +983,10 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         to the whole account and is left to reach run().
         """
         try:
-            await self.charger_control_tick(now)
+            if self.car_mapping.enabled:
+                await mapped_charger_control_tick(self, now, "wallbox_automatic", self.automatic, *self.charger_inventory(), self.explicit_car_sensors)
+            else:
+                await self.charger_control_tick(now)
         except WallboxRefusedError as exc:
             self.warn_refused_once(exc)
         except WallboxApiError as exc:
@@ -967,6 +996,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
     # An account-wide refusal stops the control loop at once rather than going on to the next charger, so it
     # reaches run() for its back-off or sign in handling - see CarChargerControl.charger_control_each()
     charger_control_fatal_errors = (WallboxRateLimitError, WallboxAuthError)
+    charger_control_refusals = (WallboxRefusedError, WallboxStateError, WallboxAuthError, WallboxRateLimitError)
 
     def charger_control_extra_state(self):
         """Save the pauses Predbat sent and the schedule hand-backs still owed alongside the shared control state.
@@ -1035,6 +1065,18 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         """Has the charger been paused, or started charging, against what Predbat set - e.g. from the Wallbox app."""
         return charger.paused if charge else charger.charging
 
+    def charger_control_start_allowed(self, key, charger):
+        """Only resume a Wallbox pause that Predbat issued."""
+        return not charger.paused or key in self.paused_by_predbat
+
+    def charger_control_stop_observed(self, charger):
+        """An explicit pause reported by the charger can settle a lost reply."""
+        return charger.charger_id not in self.stale_ids and charger.paused
+
+    def charger_control_stop_needed(self, charger):
+        """In explicit mode only an active charge needs a pause."""
+        return not self.car_mapping.enabled or charger.charging
+
     @writes
     async def charger_control_send(self, charger, charge, car_n):
         """Resume a paused charger inside a window, pause a charging one outside.
@@ -1053,10 +1095,29 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         elif not charge and charger.charging:
             self.log("Info: wallbox: pausing {} for car {}".format(charger.name, car_n))
             # Recorded and stored before it is sent: a pause whose reply is lost may still have been applied
-            if charger.charger_id not in self.paused_by_predbat:
+            new_pause = charger.charger_id not in self.paused_by_predbat
+            if new_pause:
                 self.paused_by_predbat.add(charger.charger_id)
                 await self.charger_control_save()
-            await self.transport.pause(self.api_id(charger))
+            try:
+                if self.car_mapping.enabled and (self.charger_control_save_pending or not self.car_mapping.current(car_n, charger.charger_id, charger) or not charger.charging or not self.charger_control_enabled or self.charger_control_guest):
+                    raise ChargerControlUnsent()
+                await self.transport.pause(self.api_id(charger))
+            except (ChargerControlUnsent, *self.charger_control_refusals):
+                if not self.car_mapping.enabled:
+                    raise
+                if new_pause:
+                    self.paused_by_predbat.discard(charger.charger_id)
+                raise
+
+    @writes
+    async def charger_control_hand_to_octopus(self, charger, charge):
+        """A supplier takes over a paused Wallbox without a resume or a stale claim on a future pause."""
+        if self.car_mapping.enabled and not charge:
+            self.paused_by_predbat.discard(charger.charger_id)
+            self.schedule_pending.discard(charger.charger_id)
+            return
+        await super().charger_control_hand_to_octopus(charger, charge)
 
     @writes
     async def charger_control_release_one(self, charger, charge):
@@ -1086,11 +1147,13 @@ class WallboxAPI(ComponentBase, CarChargerControl):
                 self.log("Info: wallbox: releasing {}".format(charger.name))
                 self.schedule_pending.add(charger_id)
                 await self.charger_control_save()
+                self.charger_control_check_release(charger_id, charger)
                 await self.transport.resume(self.api_id(charger))
             # Resumed, or no longer paused anyway: nothing more is owed for the pause
             self.paused_by_predbat.discard(charger_id)
             await self.charger_control_save()
         if charger_id in self.schedule_pending:
+            self.charger_control_check_release(charger_id, charger)
             await self.transport.resume_schedule(self.api_id(charger))
             self.schedule_pending.discard(charger_id)
             await self.charger_control_save()
@@ -1113,6 +1176,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         if isinstance(configuration, dict) and (configuration.get("type") == OPERATION_MODE_OCPP) == ocpp:
             return
         self.log("Info: wallbox: switching the OCPP connection of {} {} for a hold for an export".format(charger.name, "on" if ocpp else "off"))
+        if self.car_mapping.enabled:
+            self.charger_control_check_release(charger.charger_id, charger)
         await self.transport.set_ocpp_mode(self.api_id(charger), ocpp)
 
     async def charger_control_force_pause(self, charger, saved):
@@ -1144,9 +1209,12 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             await self.force_switch_ocpp(charger, False)
         elif charger.charging:
             if not saved["ocpp"] and not saved.get("paused_by_hold"):
+                self.charger_control_prepare_force_pause(charger_id, True)
                 return dict(saved, paused_by_hold=True)
             try:
-                await self.transport.pause(self.api_id(charger))
+                async with self.charger_control_force_attempt(charger_id, charger, self.charger_control_refusals):
+                    await self.transport.pause(self.api_id(charger))
+                    self.charger_control_prepare_force_pause(charger_id, False)
             except WallboxStateError as exc:
                 if charger_id not in self.force_pause_refused:
                     self.force_pause_refused.add(charger_id)
@@ -1200,8 +1268,10 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             if charger_id not in self.force_schedule_pending:
                 self.force_schedule_pending.add(charger_id)
                 await self.charger_control_save()
+            self.charger_control_check_release(charger_id, charger)
             await self.transport.resume(self.api_id(charger))
         if charger_id in self.force_schedule_pending:
+            self.charger_control_check_release(charger_id, charger)
             await self.transport.resume_schedule(self.api_id(charger))
             self.force_schedule_pending.discard(charger_id)
             await self.charger_control_save()

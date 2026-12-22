@@ -518,7 +518,14 @@ DEBUG_EXCLUDE_LIST = [
     "battery_charge_rate_grid",
     "battery_discharge_rate_grid",
     "control_ledger",
+    "charger_force_hold_owners",
+    "charger_owned_wiring",
     "control_monitor",
+    "charger_auto_wired_sensors",
+    "accepted_charger_plan",
+    "_local_dispatches",
+    "_plan_dispatch_versions",
+    "_plan_grid_windows",
 ]
 
 
@@ -2645,6 +2652,36 @@ def minutes_to_time(updated, now):
     timeday = updated - now
     minutes = int(timeday.seconds / 60) + int(timeday.days * 60 * 24)
     return minutes
+
+
+def dispatch_rows(data, parse_time):
+    """Read SmartFlex GraphQL lists. A partial plan cannot prove a withdrawal or a new
+    discount. Valid completed records stand independently, even in a mixed response.
+    """
+
+    def valid(row, planned):
+        """Check each field before the adapters trim times and convert energy."""
+        if not isinstance(row, dict):
+            return False
+        start, end = parse_time(row.get("start")), parse_time(row.get("end"))
+        if not start or not end or not start.tzinfo or not end.tzinfo or end <= start:
+            return False
+        meta = row.get("meta", {})
+        if not planned and meta is None:
+            meta = {}
+        if not isinstance(meta, dict) or any(label is not None and not isinstance(label, str) for label in (row.get("type"), meta.get("source"), meta.get("location"))):
+            return False
+        energy = row.get("energyAddedKwh", row.get("delta")) if planned else row.get("delta")
+        try:
+            return energy is None or (not isinstance(energy, bool) and math.isfinite(float(energy) * max(1, (end - start).total_seconds() / 60)))
+        except (ValueError, TypeError, OverflowError):
+            return False
+
+    raw = data.get("flexPlannedDispatches")
+    history = data.get("completedDispatches")
+    planned = [row for row in raw if valid(row, True)] if isinstance(raw, list) else []
+    completed = [row for row in history if valid(row, False)] if isinstance(history, list) else []
+    return planned, completed, isinstance(raw, list) and len(raw) == len(planned)
 
 
 def strptime_aware(time_str, time_format):

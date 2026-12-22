@@ -126,7 +126,7 @@ happened to run first - the catalogue observes them, it does not resolve them:
 | `duplicate_serial` | Two components claim the same hardware serial - including a serial a gateway record fronts on behalf of the batteries behind it, not only the serial identifying the record itself |
 | `multiple_inverter_sources` | More than one component reports an inverter record at all (e.g. both GivTCP and GE Cloud) |
 | `multiple_import_meters` | More than one component reports an import meter |
-| `contested_car_slots` | A car is reported by a component that reports no charger, alongside a component that reports both a charger and a car - two components with a different idea of what should occupy a car slot |
+| `contested_car_slots` | A component reporting a car without a charger appears alongside a charger integration and Discovery cannot verify separate car indices. For example, a supplier on Car 0 and a validated charger on Car 1 clear the warning. Overlapping, positional or incomplete assignments can still trigger it. |
 
 ## Automatic configuration
 

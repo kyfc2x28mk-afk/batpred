@@ -6,6 +6,20 @@ Every entry is an observation from a past investigation, not a statement about c
 
 Compacted 2026-11-05 from 730KB of per-issue detail, and consolidated again on 2026-11-23, 2026-11-27, 2026-11-30, 2026-12-01, 2026-12-05, 2026-12-06, 2026-12-09, 2026-12-12, 2026-12-18 and 2026-12-19 (a full fact-check against main that took it from 394KB to about 177KB). The story behind an entry is in the issue or PR it cites, and in the last uncompacted version: `git show ea6ba38d:tools/debug-journal.md`.
 
+## Charger recovery while data is unavailable
+
+- Reboot twice with the ownership pair unavailable. A receipt can contain a control disable or an individual pause even before the ledger can be read. Compare the socket commands with the same sequence without a restart.
+- With dispatch trust off, fail the poll just before a listed start and restore it on the boundary without charging. A retained forecast must count as demand without resetting trust or offering a slot for export cancellation.
+
+## Car windows under a site import limit
+
+- With a 6 kW limit the final load forecast extended a five-minute car slot. After supplier evidence expired, the original end time blocked a valid start on the ordinary tariff. Check the underlying price over the entire final window. The `charger_plan_authority` regression includes one expensive minute as a negative control.
+
+## Hypervolt release after a missing device and stale dispatch data
+
+- In an offline run a pause at second 1795 reached storage before the device disappeared from the list at 1800. The next hand-back sent a release despite the displayed pause. Trace the hardware ID, pending stop and actual transport together. Replay `hypervolt_authority` with and without the pause.
+- For stale schedules compare the accepted car window with the Home Assistant attributes even if both switch states are off. `charger_plan_authority` exercises a failed write and a later successful calculation. In `dispatch_evidence` check battery discharge between five-minute boundaries as well as at the boundary. A retained forecast can protect an active charge without proving a new discount.
+
 ## Replay the reporter's debug file
 
 `predbat_debug.yaml` is a full state dump the harness replays against the current tree:
@@ -240,6 +254,9 @@ Grep for the named symbol rather than trusting a line number.
 
 ### GE Cloud (`gecloud.py`)
 
+- **Gateway EV control suspended after switching from Cloud.** A saved Cloud stop still reserves the EV route even if Cloud control is off. Check the original Cloud UUID, discovery and storage. Cloud hand-back sends a real start, so supervise it with Gateway EV control disabled. An OCPP name alone cannot establish a second physical charger.
+- **Cloud hand-back and HTTP 401.** Turning control off requests release of an existing stop (#5788). A single OAuth retry can still be correct. Check the original UUID, supplier, switch direction and actual POST count. Hand-back backs off per charger without sleeping in the peer control loop. Investigate storage warnings before transferring control because a failed local read can look like a missing record.
+
 - Null cloud fields: `merge_non_null(fresh, previous)` keeps the last good value, so a failed poll feeds stale SoC/power. It always returns a copy, so object identity never detects a failed read; judge the raw response, as `meter_has_load_reading()` does. (GH#6476)
 - Status `time` fields advance irregularly (10–25 minutes apart) and skew reaches ~112 s during export, so a freshness gate on them rejects ordinary frames; read `live_display_samples` first. (closed PR #5868)
 - **GE Cloud goes quiet until midnight / HTTP 429**: a personal key has a daily allowance. A 429 is not retried: calls are held off to just after midnight UK time (else a minute doubling to an hour), shown in the status. `ge_cloud_status_poll_minutes` (5/10/15/30, default 5) sets the poll; one inverter uses ~260–300 calls a day at 15. Count with `./run_all --test gecloud_api_budget`. (GH#6471, PR #6476)
@@ -311,9 +328,25 @@ Grep for the named symbol rather than trusting a line number.
 
 ### Hypervolt (`hypervolt.py`)
 
+- **Cancellation before a STOP goes out.** Interrupt the save at the lock, before writing or before returning. Check for a second wait in cleanup with a dirty ledger. A pending marker may already be on disk but cannot identify who paused a charger. Verify the marker again at the retry, and inspect the switch after an app pause. For export, end the hold before any retry and check for an unwanted release. See `test_hypervolt_cancelled_stop_preparation`.
+- **Repeat STOP before settlement.** Resume in the app after a confirmed stop while the planner is busy. Inspect the file at the next STOP, before its reply. A refusal must undo only the marker that attempt added. See `test_hypervolt_repeat_stop_ownership` (PR #6716 follow-up).
+
+- **A fresh permission cannot identify the writer.** Lose a STOP reply, then observe a pause before settlement and after two boots. Check `ownership_uncertain` in all three cases, including export. Compare with a positive reply and observed pause before restart. See `test_hypervolt_lost_reply_round_trip` (PR #6716 follow-up).
+- **A user pause can arrive during a resume or shutdown.** Check every save of `manual_stop_due`, then reconstruct the component and inspect its first eligible command. Verify charging separately with a power reading. A saved pause alone cannot stop the car. (PR #6716 follow-up)
+- **A different charger’s current changes can delay a STOP.** To reproduce, enqueue a number event for B while A’s provisional stop is being saved. Check both the post-save and the final send gates. Only an exact control of a different listed unit can pass. Positional mode can keep a removed device in the socket table. The midpoint still leaves all pending manual work for housekeeping.
+- **A busy charger can keep the manual queue full.** In the two-unit simulation a three-second write every two seconds kept the old loop in the queue for the whole five-minute run. Take only the events present at entry. New arrivals keep their order for the next housekeeping pass and still block conflicting automatic writes. A large existing batch can still take minutes.
+
+- **Explicit car assignment after charger removal.** The account list is authoritative. The positional car order and transport state can retain old IDs. Hand-back is owed to the original hardware ID, and a removed charger can only be handed back if it appears on the account again. (PR #6716)
+- **An explicit Hypervolt hand-back can start charging.** The hardware stop record identifies the car at the time Predbat stopped it. For supplier-owned hardware, wait for an uncancelled dispatch and honour the persisted export hold deadline even if the plan sensor is absent after a restart. An unclassified supplier or conflicting car indices keep the release pending. (PR #6716 remediation)
+
 - V3 `get.session` pushes carry no `session` key and `watt_hours` drops to 0 when charging stops (fw 4009); `apply_session` resets session energy when it falls. After a restart mid-session it publishes `unavailable`, not 0, until a reading arrives (GH#6285).
 
 ### Charger control (`car_charger_control.py`, shared mixin)
+
+- **A delayed hand-back can mask a missed stop on another charger.** To reproduce, let the first poll cycle acquire a pause, restart the component against the same storage with that ID removed from the mapping but still listed, then time out its resume. Exercise both an active and an expired window on another car. Keep the hand-back and independent plan steps in the same error-isolated batch so local errors cannot skip the other car and account-wide errors still abort the batch. See `wallbox_peer_hand_back` in `tests/test_charger_mapping_safety.py`.
+- To isolate the original car reservation, introduce a previously unseen charger ID. Moving an existing charger can block that device independently. Check both the ordinary pause record and the car stored in an export hold. For timing tests, advance both monotonic clocks during the old charger's resume so the peer window closes before its own command.
+- For explicit assignments, check the configured hardware ID, the ledger's original car, current supplier ownership and the plan's captured binding version. A plan can be fresh even when its five-minute timestamp predates the binding. Read-only blocks hand-back too. An unanswered stop stays pending until the adapter confirms it or a safe retry succeeds.
+- Ohme lists devices separately from account-wide session and rule reads. An explicit assignment requires a single-device account. GivEnergy Cloud and Gateway identifiers cannot reliably distinguish two physical chargers, so choose only one control route.
 
 - **A release that does not write still forgets the charger**: `charger_control_release_held()` forgets unconditionally after `release_one()`. To say "not yet", `raise ChargerControlDeferred`. myenergi's `charger_control_release()` clears all `control_saved_modes` after `super()`, losing a deferred charger's mode. (PR #6198 review)
 - `charger_control_loaded` means nothing without storage (Hypervolt passes none). A device dropped from the account keeps its `charger_control_state` key: release walks only `charger_control_chargers()`. (PR #6276 review)
@@ -322,6 +355,8 @@ Grep for the named symbol rather than trusting a line number.
 - Tests: `./run_all --test car_charger_control`
 
 ### Discovery catalogue (coordinator.py)
+
+- For `contested_car_slots`, check the effective `octopus_intelligent_slot` and `car_charging_planned` entries alongside the validated charger assignments. Reports can stay unchanged across a rebind. Read `car_mapping.assignments` directly because calling `select()` during discovery would change the controller's candidate cars.
 
 - Containers are type-checked, not coerced (`CONTAINER_SPEC`); boolean-style facts go in `flags`. Symptom `Coordinator: <component> <container>.<key> value does not fit the container's type - dropped`; an emptied container vanishes silently (GH#5849).
 - A green contract test does not prove a constant binding is in `entities`: `assert_record_agrees()` falls back to `ratings`. Put a fixed stand-in in `entities` as `{"value": <n>, "access": "r"}`, as SolaX does (PR #6339).
@@ -1063,3 +1098,19 @@ When an investigation turns up something that passes the test above, add a bulle
 If you are running under the triage bot you cannot edit this file directly — the clone is `reset --hard` before every flow. Write the finding as a single markdown file in the queue directory named in your system prompt instead; the `/journal-update` flow folds the queue in once a day, re-checking each candidate against current `main` first, and opens a PR for a maintainer to merge.
 
 Whichever route you take, the bar is the same and it is not "interesting": record what you **verified**, say how you verified it, and keep anything you merely suspect explicitly marked as suspected. A wrong entry here is worse than a missing one — every later run trusts this file, so a confident mistake ends up in a comment posted to a real reporter. Correcting or deleting a stale entry counts as much as adding one.
+
+### Interrupted charger preparation
+
+For the shared Cloud, Wallbox, Zappi and Ohme controls, compare `preparing_stops` with `pending_stops` in a disposable ledger and capture the actual adapter calls. Interrupt both the first save and any second save of the charger mode. A pause can appear between these writes without a single command. A genuine lost transport reply has a different recovery path. For an export hold, repeat with the user pausing between the first state snapshot and the next poll. Check the hand-back after restoring the hold, including the control case where Predbat did send the pause.
+
+## Checking a lost charger pause reply
+
+For an export pause, simulate the device applying the request before the transport raises. Rebuild the adapter from the saved YAML, report the paused state, then end the slot. Check the warning and the retained record as well as the absence of a resume. An empty command trace can also mean the obligation was silently forgotten. Run a successful reply as a positive control and check both Wallbox commands.
+
+Also move the independent resume between the last active poll and the first expired poll. Check the stored `pause_seen` at the active poll, then check that the hold disappears without a resume command. A generic `stopped` reading can include an idle Wallbox or a finished Ohme session. Repeat with a lost retry to check that an older observation cannot settle the new request.
+
+## Checking a withdrawn dispatch with a second car
+
+Start with a listed slot across the half hour. Poll just after the boundary with only the other car charging, then fetch an empty plan. Check both the immediate rate and the next plan. A stale hold can first appear on the second calculation. Repeat through the actual dispatch adapters. In simulated Kraken and Octopus polls a failed query could publish a cached plan as fresh, while a settled empty Ohme session omitted the list entirely. Check the published attributes and the cache after restart as well as the query result.
+
+Also reject the plan after sensor fetch with an inverter read failure or all zero import rates. Once the scheduler clears its busy flag, a provisional cheap car slot can be visible alongside the last successful plan. Test the next mapped control tick for an unintended start, the last accepted window for a necessary stop and the next successful calculation for recovery.

@@ -33,6 +33,7 @@ For two different chargers use `car_charger: [hypervolt, wallbox]`. For two of t
 - Keep battery sizes, charge levels, limits, rates and ready times in car order. Your own charging sensors take priority at their positions. Leave a gap for a sensor Discovery supplies. Check these settings whenever you move a charger.
 - Ohme still needs car 0. The Gateway integration controls only its registered point. With this option it will not drive a Hub reporting multiple points. Where the same serial is reported locally and in the cloud, use the local entry. AlphaESS and Sigenergy supply readings only.
 - After a change the charger waits for a new successful calculation. A failed calculation cannot start it from a previously published slot. Loss of a supplier confirmation can withhold a start that depends on a discounted dispatch. Check the charger itself if a command was already sent.
+- If an export hold ends while Predbat still controls the charger, release waits for that car’s own eligible window. Turning control off hands the charger back to its owner.
 - With explicit assignments a Hypervolt or Wallbox already paused without a recorded Predbat stop may need resuming individually. A Hypervolt pause made with its individual Predbat switch is saved with its existing control settings. Check the switch and charger after a storage or communication failure.
 
 ## Ohme car charger direct integration

@@ -1395,6 +1395,14 @@ class CarChargerControl:
         dispatch failing and cancel its slots - and their cheap rate.
         """
         hold = self.charger_control_force_holds[key]
+        # An expired export hold is not permission to start a directly controlled car. Keep
+        # the obligation by device until its own window, without extending the cancelled slot.
+        # Handing control back to the owner (disabled control, guest or read only) is separate.
+        follows_plan = self.charger_control_explicit and self.charger_control_active and self.charger_control_enabled and not self.charger_control_guest and not self.charger_control_read_only_now()
+        if follows_plan:
+            plan = self.charger_control_plan(hold["car"], key, handle)
+            if not plan or not in_car_plan_window(plan[0], self.now_utc_exact):
+                return
         handed_back = False
         if hold["stopped"]:
             # No longer confirmed stopped once a resume may have gone out, applied or not, so if the hold is
@@ -1404,7 +1412,7 @@ class CarChargerControl:
         try:
             if self.charger_control_explicit and not self.charger_control_plan_ready(hold["car"], key, handle):
                 return
-            with self.charger_control_request(key, handle, hold["car"]):
+            with self.charger_control_request(key, handle, hold["car"], True if follows_plan else None):
                 await self.charger_control_force_resume(handle, hold["saved"] or {})
             handed_back = await self.charger_control_force_handed_back(handle, hold["saved"] or {})
         finally:

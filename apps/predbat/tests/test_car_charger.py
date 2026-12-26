@@ -462,8 +462,13 @@ def test_export_recovery():
     assert not step(True)
     coordinator.begin_car_plan()
     assert not step(False)
+    # A hold restored from a previous run can expire with cancellation switched off.
+    api.charger_control_force_holds[key]["end"] = (api.now_utc_exact - timedelta(minutes=5)).isoformat()
+    _plan(base, [0])
+    assert not _tick(api)
+    assert key in api.charger_control_force_holds
     _plan(base, [1])
-    assert step(False) == [False]
+    assert _tick(api) == [(key, False)]
     charger.release_state = "default"
     assert not step(False)
     assert key not in api.charger_control_force_holds

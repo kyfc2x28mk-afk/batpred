@@ -76,6 +76,8 @@ def assign_cars(placement, choices, reserved, known):
     free = []
     # Count a device still waiting for its entities too: a bare name cannot distinguish it from its peer.
     reported = available + placement["waiting"] + placement["standby"]
+    if len({entry["device_id"] for entry in reported}) != len(reported):
+        warnings.append("car_charger: duplicate Discovery id. Check the charger serials")
     for car in range(PREDBAT_MAX_CARS):
         choice = choices[car] if car < len(choices) else None
         if isinstance(choice, str):

@@ -1587,17 +1587,22 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
                 KRAKEN_DISPATCHES_QUERY.format(account_number=self.account_id, device_id=device_id),
                 "dispatches",
             )
-            if self.explicit_car_chargers and self._coordinator():
+            coordinator = self._coordinator() if self.explicit_car_chargers else None
+            if coordinator:
                 suffix = self._device_index_suffix(device_id)
                 entity = self.get_entity_name("binary_sensor", "intelligent_dispatch" + ("_" + suffix if suffix else ""))
-                rows = (data or {}).get("flexPlannedDispatches")
-                planned = self._normalize_dispatches(rows, completed=False) if isinstance(rows, list) else None
-                self._coordinator().observe_dispatch(entity, planned, self.now_utc_exact)
+                rows = data.get("flexPlannedDispatches") if isinstance(data, dict) else None
+                if not coordinator.valid_dispatch_rows(rows):
+                    # Revoke permission while keeping any independent completed history.
+                    coordinator.observe_dispatch(entity, None, self.now_utc_exact)
+                    data = dict(data, flexPlannedDispatches=None) if isinstance(data, dict) else None
             if data is None:
                 continue
             fetched = True
             device["dispatches_fetched_at"] = datetime.now(timezone.utc).isoformat()
             device["planned_dispatches"] = self._normalize_dispatches(data.get("flexPlannedDispatches"), completed=False)
+            if coordinator and data.get("flexPlannedDispatches") is not None:
+                coordinator.observe_dispatch(entity, device["planned_dispatches"], self.now_utc_exact)
             new_completed = self._normalize_dispatches(data.get("completedDispatches"), completed=True)
             device["completed_dispatches"] = self._merge_completed_dispatches(device.get("completed_dispatches", []), new_completed)
         return fetched

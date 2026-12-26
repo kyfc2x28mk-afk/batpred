@@ -19,6 +19,8 @@ For example, keep your supplier's dispatch sensor and the separate power and ene
 
 A cheaper household rate can give car 1 a charging window if its own target, price limit and other settings allow it. Car 0's dispatch alone cannot start car 1. Keep your existing supplier settings. Do not enable Predbat control on equipment run by your supplier.
 
+An empty list (`car_charger: []`) opts into these assignment and control rules with every position automatic. Within a list, `null`, a blank YAML item and `""` all mean automatic. Only `none` reserves a position. A top-level null or a single name without a list is invalid.
+
 For two different chargers use `car_charger: [hypervolt, wallbox]`. For two of the same make copy each full id from Discovery, including the part before the colon.
 
 ```yaml
@@ -28,13 +30,13 @@ For two different chargers use `car_charger: [hypervolt, wallbox]`. For two of t
 ```
 
 - Use `hypervolt`, `wallbox`, `myenergi` (Zappi), `gecloud`, `gateway` or `ohme` only when there is exactly one matching charger. Use a full id to pin the hardware across restarts. A name alone cannot distinguish a replacement after a restart.
-- A blank entry (`null` or `""`) or a position beyond your list allows automatic allocation. Remaining chargers fill free positions in Discovery order, skipping supplier dispatches and cars wired by hand. Predbat can raise `num_cars` to fit, up to eight. Use `none` to leave a specific car without a discovered charger.
+- Positions beyond your list also allow automatic allocation. Remaining chargers fill free positions in Discovery order, skipping supplier dispatches and cars wired by hand. Predbat can raise `num_cars` to fit, up to eight.
 - A missing, ambiguous, duplicate or unknown choice keeps that position free and suspends automatic filling. Other unique choices can still work. Check the log and Discovery before enabling control. A list longer than eight is rejected. One charger cannot serve two cars.
-- Keep battery sizes, charge levels, limits, rates and ready times in car order. Your own charging sensors take priority at their positions. Leave a gap for a sensor Discovery supplies. Check these settings whenever you move a charger.
+- Keep battery sizes, charge levels, limits, rates and ready times in car order. Independent meters keep their car positions. A sensor that Discovery recognises as the charger's own follows the charger, so it is counted only once. Leave a gap for a sensor Discovery supplies. Check these settings whenever you move a charger.
 - Ohme still needs car 0. The Gateway integration controls only its registered point. With this option it will not drive a Hub reporting multiple points. Where the same serial is reported locally and in the cloud, use the local entry. AlphaESS and Sigenergy supply readings only.
 - After a change the charger waits for a new successful calculation. A failed calculation cannot start it from a previously published slot. Loss of a supplier confirmation can withhold a start that depends on a discounted dispatch. Predbat checks the separate planned sensor if configured. An action alone cannot confirm the discount again at the charger, so a start that depends on it is withheld. Check the charger itself if a command was already sent.
 - If an export hold ends while Predbat still controls the charger, release waits for that car’s own eligible window. Turning control off hands the charger back to its owner.
-- With explicit assignments a Hypervolt or Wallbox already paused without a recorded Predbat stop may need resuming individually. A Hypervolt pause made with its individual Predbat switch is saved with its existing control settings. Check the switch and charger after a storage or communication failure.
+- With explicit assignments a Hypervolt or Wallbox already paused without a recorded Predbat stop may need resuming individually. A Hypervolt pause made with its individual Predbat switch is saved with its existing control settings. The charger waits for fresh permission information before Predbat can release a Hypervolt stop. Wallbox pauses saved under the old account id cannot authorise a resume by serial. Check the switch and charger after changing numbering or after a storage or communication failure.
 
 ## Ohme car charger direct integration
 
@@ -395,6 +397,8 @@ A Zappi Predbat controls is Stopped outside a planned window, so it no longer di
 The GivEnergy Gateway's `gateway_evc_control` (above) works the same way: off unless you set it.
 
 ### Octopus Intelligent and charger control
+
+With `car_charger`, keep a supplier dispatch and a directly controlled charger on **separate** cars. Except for Ohme's own scheduling integration, a dispatch sensor on the same car blocks automatic commands, including hand-back, even with “charger follows car” on or Intelligent charging off. Check the charger before switching modes. The automatic numbering rules below apply when you omit `car_charger`.
 
 On Octopus Intelligent (or E.ON/EDF SmartFlex through the Kraken component), what Predbat does depends on which device Octopus drives for that car. Predbat reads this from the car's own dispatch sensor in `octopus_intelligent_slot`:
 

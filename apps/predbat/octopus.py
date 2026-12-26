@@ -3294,6 +3294,36 @@ class OctopusAPI(ComponentBase):
         )
         return catalogue or {}
 
+    def _planned_dispatches(self, plannedDispatches):
+        """Parse supplier rows before any cached forecast can be substituted."""
+        planned = []
+        for plannedDispatch in plannedDispatches:
+            start = plannedDispatch.get("start", None)
+            end = plannedDispatch.get("end", None)
+            if not (start and end):
+                self.log("Warn: OctopusAPI: Planned dispatch missing start or end time, skipping: {}".format(plannedDispatch))
+                continue
+            delta = plannedDispatch.get("energyAddedKwh", plannedDispatch.get("delta", None))
+            dispatch_type = plannedDispatch.get("type", "")
+            meta = plannedDispatch.get("meta", {})
+            try:
+                delta = dp4(float(delta))
+            except (ValueError, TypeError):
+                delta = None
+
+            dispatch = {"start": start, "end": end, "charge_in_kwh": delta, "source": meta.get("source", dispatch_type), "location": meta.get("location", None)}
+            # Keep planned (flexPlannedDispatches) entries in the planned list only - do NOT promote
+            # in-progress slots into completed_dispatches (see issue #4114). flexPlannedDispatches is
+            # Octopus's optimiser schedule and includes plug-independent SMART grid-flex events that
+            # Octopus routinely withdraws on its next re-plan. Promoting them immortalised provisional
+            # slots as permanent cheap "completed" slots that never had a matching real dispatch.
+            # Genuine charging is still cached below via the metered completedDispatches feed
+            # (location=AT_HOME).
+            #
+            self.trim_started_dispatch(dispatch, self.now_utc_exact)
+            planned.append(dispatch)
+        return planned
+
     async def async_get_intelligent_devices(self, account_id, device_id):
         """
         Get the intelligent dispatches/device
@@ -3344,6 +3374,19 @@ class OctopusAPI(ComponentBase):
                 completed = self.get_intelligent_completed_dispatches(IntelligentdeviceID)
 
                 dispatch_result = await self.async_graphql_query(intelligent_dispatches_query.format(account_id=account_id, device_id=IntelligentdeviceID), "get-intelligent-dispatches", ignore_errors=True)
+                coordinator = self._coordinator() if self.explicit_car_chargers else None
+                if coordinator:
+                    # Use this reply before awaiting settings. The forecast may later substitute
+                    # cached rows during a replan, but they must never authorise a charger.
+                    entity = self.get_entity_name("binary_sensor", "intelligent_dispatch", index=self.device_id_to_index_suffix(IntelligentdeviceID))
+                    rows = dispatch_result.get("flexPlannedDispatches") if isinstance(dispatch_result, dict) else None
+                    if coordinator.valid_dispatch_rows(rows):
+                        planned = self._planned_dispatches(rows)
+                        current = [] if self.dispatch_current_state(dispatch_result, IntelligentdeviceID) in OCTOPUS_STATES_NOT_DISPATCHING else sorted(planned, key=lambda row: str2time(row["start"]))
+                        coordinator.observe_dispatch(entity, current, self.now_utc_exact)
+                    else:
+                        coordinator.observe_dispatch(entity, None, self.now_utc_exact)
+                        dispatch_result = dict(dispatch_result, flexPlannedDispatches=None) if isinstance(dispatch_result, dict) else None
                 if IntelligentdeviceID:
                     device_setting_data = await self.async_graphql_query(intelligent_settings_query.format(account_id=account_id, device_id=IntelligentdeviceID), "get-intelligent-settings")
                     if device_setting_data:
@@ -3393,31 +3436,8 @@ class OctopusAPI(ComponentBase):
                 if dispatch_result:
                     plannedDispatches = dispatch_result.get("flexPlannedDispatches") or []
                     completedDispatches = dispatch_result.get("completedDispatches") or []
-                    for plannedDispatch in plannedDispatches:
-                        start = plannedDispatch.get("start", None)
-                        end = plannedDispatch.get("end", None)
-                        if not (start and end):
-                            self.log("Warn: OctopusAPI: Planned dispatch missing start or end time, skipping: {}".format(plannedDispatch))
-                            continue
-                        delta = plannedDispatch.get("energyAddedKwh", plannedDispatch.get("delta", None))
-                        dispatch_type = plannedDispatch.get("type", "")
-                        meta = plannedDispatch.get("meta", {})
-                        try:
-                            delta = dp4(float(delta))
-                        except (ValueError, TypeError):
-                            delta = None
-
-                        dispatch = {"start": start, "end": end, "charge_in_kwh": delta, "source": meta.get("source", dispatch_type), "location": meta.get("location", None)}
-                        # Keep planned (flexPlannedDispatches) entries in the planned list only - do NOT promote
-                        # in-progress slots into completed_dispatches (see issue #4114). flexPlannedDispatches is
-                        # Octopus's optimiser schedule and includes plug-independent SMART grid-flex events that
-                        # Octopus routinely withdraws on its next re-plan. Promoting them immortalised provisional
-                        # slots as permanent cheap "completed" slots that never had a matching real dispatch.
-                        # Genuine charging is still cached below via the metered completedDispatches feed
-                        # (location=AT_HOME).
-                        #
-                        self.trim_started_dispatch(dispatch, self.now_utc_exact)
-                        planned.append(dispatch)
+                    if not coordinator:
+                        planned = self._planned_dispatches(plannedDispatches)
                     for completedDispatch in completedDispatches:
                         start = completedDispatch.get("start", None)
                         end = completedDispatch.get("end", None)
@@ -3458,13 +3478,10 @@ class OctopusAPI(ComponentBase):
                     planned = self.planned_dispatches_for_state(IntelligentdeviceID, planned, current_state)
 
                 # Sort by start time
-                planned = sorted([x for x in planned if x.get("start")], key=lambda x: parse_date_time(x.get("start")))
+                # The explicit dispatch validator also accepts timestamps with fractional seconds.
+                parse_start = str2time if coordinator else parse_date_time
+                planned = sorted([x for x in planned if x.get("start")], key=lambda x: parse_start(x.get("start")))
                 completed = sorted([x for x in completed if x.get("start")], key=lambda x: parse_date_time(x.get("start")))
-
-                if self.explicit_car_chargers and self._coordinator():
-                    entity = self.get_entity_name("binary_sensor", "intelligent_dispatch", index=self.device_id_to_index_suffix(IntelligentdeviceID))
-                    fresh = isinstance((dispatch_result or {}).get("flexPlannedDispatches"), list)
-                    self._coordinator().observe_dispatch(entity, planned if fresh else None, self.now_utc_exact)
 
                 # Prune completed dispatches for results older than 5 days
                 completed = [x for x in completed if x.get("start") and parse_date_time(x.get("start")) > self.now_utc_exact - timedelta(days=5)]

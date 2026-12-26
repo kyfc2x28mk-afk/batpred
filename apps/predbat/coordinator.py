@@ -38,8 +38,8 @@ from decimal import Decimal, InvalidOperation
 from bindings import BINDING_SETTINGS, COMPACT_SETTINGS, LIMITED_SETTINGS, SUMMED_SETTINGS, build_bindings, limit_messages, replay_bindings, slot_map, slot_value
 from car_bindings import CAR_SETTINGS, ENERGY_SETTINGS, assign_cars, assigned_car_settings, reserved_cars, car_map, desired_car_settings, desired_num_cars, hand_wired_entries, hand_wired_note, kept_settings, place_chargers, same_setting
 from component_base import note_apps_yaml_override
-from const import PREDBAT_MAX_CARS, RUN_EVERY
-from utils import is_secret_key
+from const import DISPATCH_SOURCE_CHARGER_SCHEDULE, OCTOPUS_MANUAL_DISPATCH_SOURCES, PREDBAT_MAX_CARS, RUN_EVERY
+from utils import is_secret_key, str2time
 
 SCHEMA_VERSION = 2
 
@@ -656,28 +656,52 @@ class Coordinator:
             live, cancelled, discounted = [], [], []
             for slot in slots:
                 start, end = slot["start"], slot["end"]
-                window = (base.plan_local_stamp(start), base.plan_local_stamp(end))
                 if (start, end) in base.car_cancelled_for_export.get(car, ()):
-                    cancelled.append(window)
+                    cancelled.append((base.plan_local_stamp(start), base.plan_local_stamp(end)))
                 elif slot["kwh"] > 0:
-                    live.append(window)
-                    if any(base.io_adjusted.get(minute) for minute in range(start, end)):
-                        discounted.append(window)
+                    # The planner can merge an independently cheap period with an equally priced dispatch.
+                    # Losing the dispatch must leave the independent part usable.
+                    interval = base.plan_interval_minutes
+                    while start < end:
+                        period_end = (start // interval + 1) * interval
+                        stop = min(end, period_end)
+                        window = (base.plan_local_stamp(start), base.plan_local_stamp(stop))
+                        if any(base.io_adjusted.get(minute) for minute in range(start, stop)):
+                            discounted.append((window, base.plan_local_stamp(period_end)))
+                        else:
+                            live.append(window)
+                        start = stop
             windows[car] = (live, cancelled, discounted)
         entities = self._dispatch_entities()
         with self.lock:
             if (self.car_generation, entities) == generation:
                 self.car_plan = (windows, entities, copy.deepcopy(base.octopus_slots_planned or {}), base.now_utc + timedelta(minutes=2 * RUN_EVERY))
 
+    @staticmethod
+    def valid_dispatch_rows(rows):
+        """Only accept a complete supplier response, including a deliberate empty schedule."""
+        if not isinstance(rows, list):
+            return False
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("meta", {}), dict):
+                return False
+            try:
+                if str2time(row.get("start")) >= str2time(row.get("end")):
+                    return False
+            except (ValueError, TypeError):
+                return False
+        return True
+
     def observe_dispatch(self, entity, planned, now):
         """Remember a supplier reply before publishing it. A failed query can keep the forecast, but cannot confirm a discount."""
         with self.lock:
             self.dispatch_observations[entity] = (copy.deepcopy(planned), now + timedelta(minutes=RUN_EVERY))
 
-    def _dispatch_current(self, entities, planned, now):
-        """Do the dispatches used for pricing still agree with the supplier? Ignore trimming of an active slot."""
+    def _dispatch_current(self, entities, planned, now, period_end):
+        """Require a matching dispatch in this billing period. Two empty schedules cannot confirm a held price."""
         from octopus import dispatch_slots_signature
 
+        confirmed = False
         for car, sensors in enumerate(entities):
             if not sensors:
                 continue
@@ -701,7 +725,19 @@ class Coordinator:
                 return False
             if dispatch_slots_signature([expected], now, include_energy=False) != dispatch_slots_signature([current], now, include_energy=False):
                 return False
-        return True
+            for row in current:
+                if row.get("held") or row.get("source") in OCTOPUS_MANUAL_DISPATCH_SOURCES or row.get("source") == DISPATCH_SOURCE_CHARGER_SCHEDULE or (row.get("location") and row["location"] != "AT_HOME"):
+                    continue
+                try:
+                    start = str2time(row.get("start", row.get("startDtUtc")))
+                    end = str2time(row.get("end", row.get("endDtUtc")))
+                except (ValueError, TypeError):
+                    return False
+                if start >= end:
+                    return False
+                if start < period_end and now < end:
+                    confirmed = True
+        return confirmed
 
     def _dispatch_entities(self):
         """Keep both the supplier binding and the planned feed used by fetch. Actions have no sensor to recheck."""
@@ -732,8 +768,9 @@ class Coordinator:
         if car < len(entities) and entities[car] and source != "ohme":
             return None
         live, cancelled, discounted = windows[car]
-        if discounted and not self._dispatch_current(entities, planned, now):
-            live = [window for window in live if window not in discounted]
+        # Recheck the relevant period at the command, including on retries and at a period boundary.
+        if discounted:
+            live = live + [window for window, end in discounted if window[0] <= now < window[1] and self._dispatch_current(entities, planned, now, end)]
         return (live, cancelled) if plan is self.car_plan else None
 
     def car_pass_failed(self):
@@ -1046,6 +1083,18 @@ class Coordinator:
             self.log("Coordinator: inverter slot {} configured from {} ({})".format(index, entry["source"], entry["device_id"]))
         self._check(written, bindings, sources)
 
+    def set_car_dispatches(self, value):
+        """A supplier can first report after a charger has already taken its car."""
+        with self.configure_lock:
+            with self.lock:
+                self.car_plan = None
+                self.car_generation += 1
+                chargers = bool(self.chargers)
+            result = self.base.set_arg("octopus_intelligent_slot", value)
+            if chargers:
+                self._run_pass(self._car_pass, CAR_PASS)
+            return result
+
     def _car_pass(self, before):
         """Write the car settings and num_cars from the opted-in chargers. `before` collects each written setting's prior value.
 
@@ -1066,7 +1115,14 @@ class Coordinator:
         live = self._read_arg("num_cars")
         explicit = "car_charger" in raw
         if explicit:
-            reserved = reserved_cars(self._read_arg("octopus_intelligent_slot"), baseline)
+            slots = self._read_arg("octopus_intelligent_slot")
+            if "ohme" in options:
+                # Ohme publishes its own schedule after it is allocated car 0.
+                from ohme import SLOT_ACTIVE_ENTITY
+
+                if slots == SLOT_ACTIVE_ENTITY or slots == [SLOT_ACTIVE_ENTITY]:
+                    slots = None
+            reserved = reserved_cars(slots, baseline)
             warnings = assign_cars(placement, raw["car_charger"], reserved, self.named_chargers)
             if self.car_notes_ready:
                 for warning in warnings:

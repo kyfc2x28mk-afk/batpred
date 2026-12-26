@@ -301,6 +301,10 @@ def _apps_schema_value(spec):
     if spec.get("or_auto"):
         choices.append({"const": "auto"})
     schema = choices[0] if len(choices) == 1 else {"anyOf": choices}
+    if "max_entries" in spec:
+        schema.update(type="array", maxItems=spec["max_entries"])
+        if spec.get("blank_entries"):
+            schema["items"]["type"] = [schema["items"]["type"], "null"]
     if spec.get("allowed"):
         schema = {"enum": spec["allowed"]}
     if "min" in spec:

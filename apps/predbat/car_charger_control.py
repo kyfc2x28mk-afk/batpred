@@ -327,9 +327,14 @@ class CarChargerControl:
             raise ChargerControlDeferred()
         accepted = self._coordinator().car_plan
 
+        def control_mode():
+            return self.charger_control_active, self.charger_control_enabled, self.charger_control_guest, self.charger_control_read_only_now()
+
+        mode = control_mode()
+
         def check():
             """Revalidate the original decision in the requesting task."""
-            if self._coordinator().car_plan is not accepted:
+            if self._coordinator().car_plan is not accepted or mode != control_mode():
                 raise ChargerControlDeferred()
             self.charger_control_check(told[0], key, handle, charge)
 

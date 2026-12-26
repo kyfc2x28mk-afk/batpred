@@ -51,6 +51,17 @@ def run_car_charger_tests(my_predbat=None):
         test_export_recovery,
         test_independent_retry,
         test_unplugged,
+        test_assignment_config,
+        test_late_dispatch,
+        test_wallbox_requests,
+        test_wallbox_identity,
+        test_hypervolt_removed,
+        test_hypervolt_new_pause,
+        test_hypervolt_deferred_release,
+        test_hypervolt_hold_ownership,
+        test_hypervolt_hold_restart,
+        test_dispatch_confirmation,
+        test_octopus_confirmation,
         test_stale_stop,
     )
     return sum(test() for test in tests) + test_scheduler(my_predbat)
@@ -444,7 +455,7 @@ def test_other_chargers():
     _plan(base, [0, 1])
     assert discovery._commands(wallbox, hypervolt) == ([], [])
     charger = wallbox.ordered_chargers()[0]
-    wallbox.paused_by_predbat.add(charger.charger_id)
+    wallbox.paused_by_predbat.add(wallbox.control_key(charger))
     assert discovery._commands(wallbox, hypervolt) == (["resume"], [])
     print("PASS: explicit manufacturer order, Cloud UUID, Zappi and Wallbox control")
     return 0
@@ -583,4 +594,334 @@ def test_stale_stop():
     assert _tick(api) == [(charger.charger_id, True)]
     assert not api.released_by_predbat
     print("PASS: stale permission cannot earn release rights, protective stop remains available")
+    return 0
+
+
+def test_assignment_config():
+    """Validate apps.yaml and editor inputs, including an empty list and a blank in a YAML sequence."""
+    import predbat
+    import yaml
+    from config import APPS_SCHEMA
+    from tests.test_infra import TestHAInterface
+    from web import _apps_schema_value
+
+    schema = _apps_schema_value(APPS_SCHEMA["car_charger"])
+    assert schema["type"] == "array" and schema["maxItems"] == 8 and "null" in schema["items"]["type"]
+    for value, valid in (("null", False), ("wallbox", False), ("[none, null, '']", True), ("[]", True), ("[none, none, none, none, none, none, none, none, none]", False)):
+        base = predbat.PredBat()
+        base.args = yaml.safe_load("num_cars: 2\ncar_charger: " + value)
+        base.initialize_state()
+        base.ha_interface = TestHAInterface()
+        base.ha_interface.base = base
+        base.auto_config()
+        base.validate_config()
+        assert ("car_charger" not in base.arg_errors) == valid, value
+    print("PASS: assignment list, blank entries and application validation")
+    return 0
+
+
+def test_late_dispatch():
+    """Keep Ohme's own car, but move a provisional automatic assignment when a real supplier appears."""
+    from tests.test_kraken import make_kraken_api
+
+    base = discovery._charger_base({"car_charger": []})
+    base.car_slot_owner = None
+    ohme = discovery._make_ohme(base)
+    ohme.ohme_control = False
+    assert run_async(ohme.run(0, True))
+    base.components.coordinator.configure()
+    assert run_async(ohme.run(120, False))
+    assert base.args["octopus_intelligent_slot"] and base.args["car_charging_power"][0]
+
+    base = discovery._charger_base({"car_charger": []})
+    discovery._start_charger(base, "hypervolt")
+    power = base.args["car_charging_power"][0]
+    _plan(base, [0])
+    kraken = make_kraken_api()
+    kraken.base, kraken.args = base, base.args
+    kraken.intelligent_devices = {"ev-1": {"device_id": "ev-1"}}
+    kraken._publish_dispatch_sensors()
+    assert base.args["car_charging_power"] == [None, power] and base.args["num_cars"] == 2
+    assert base.components.coordinator.car_plan is None
+    _plan(base, [1])
+    kraken._publish_dispatch_sensors()
+    assert base.components.coordinator.car_plan is not None
+    print("PASS: an Ohme schedule keeps its charger, late supplier positions take effect immediately")
+    return 0
+
+
+def test_wallbox_requests():
+    """Change control during authentication. Inspect the actual HTTP writes and the next eligible window."""
+    from wallbox import WallboxTransport, normalise_charger
+    from tests import test_wallbox as stub
+
+    for interruption in ("manual", "plan", "read_only", "normal"):
+        base = discovery._charger_base({"num_cars": 2, "car_charger": ["none", "wallbox"]})
+        api = discovery._make_wallbox(base)
+        api.transport.statuses[101] = stub._status()
+        assert run_async(api.run(0, True))
+        _plan(base)
+        session, requests = stub._session([])
+        api.transport = WallboxTransport(base.log, "", "", session_factory=lambda: session)
+        api.transport.token = "mock"
+
+        async def login():
+            if interruption == "manual":
+                await api.switch_event("switch." + api.entity_prefix("101") + "_charging", "turn_off")
+            elif interruption == "plan":
+                base.components.coordinator.begin_car_plan()
+            elif interruption == "read_only":
+                base.set_read_only_axle = True
+
+        api.transport.authenticate = mock.AsyncMock() if interruption in ("manual", "normal") else login
+        run_async(api.control_tick(api.now_utc_exact))
+        sent = interruption in ("manual", "normal")
+        assert bool(api.paused_by_predbat) == sent
+        assert [call["json"]["action"] for call in requests] == ([2] if sent else [])
+        requests.clear()
+        base.set_read_only_axle = False
+        api.chargers["101"] = normalise_charger(101, stub._status(status_id=182, power=0))
+        _plan(base, [1])
+        api.transport.authenticate = login if interruption == "manual" else mock.AsyncMock()
+        run_async(api.control_tick(api.now_utc_exact))
+        assert [call["json"]["action"] for call in requests] == ([1] if interruption == "normal" else [])
+    print("PASS: Wallbox only releases a pause it sent and honours pending manual intervention")
+    return 0
+
+
+def test_wallbox_identity():
+    """One serial reported twice, or different hardware at the same API address, cannot borrow a pause."""
+    from tests import test_wallbox as stub
+
+    base = discovery._charger_base({"num_cars": 2, "car_charger": []})
+    api = discovery._make_wallbox(base)
+    api.transport.statuses = {101: stub._status(), 202: stub._status()}
+    assert run_async(api.run(0, True))
+    _plan(base, [1])
+    assert not api.charger_control_assignments()
+    base = discovery._charger_base({"num_cars": 2, "car_charger": ["wallbox:900001", "wallbox:900002"]})
+    api = discovery._make_wallbox(base)
+    api.transport.statuses[101] = stub._status()
+    assert run_async(api.run(0, True))
+    _plan(base)
+    run_async(api.control_tick(api.now_utc_exact))
+    assert ("pause", 101) in api.transport.calls
+    api.transport.statuses[101] = stub._status(status_id=182, power=0)
+    api.transport.statuses[101]["config_data"]["serial_number"] = "900002"
+    assert run_async(api.run(0, False))
+    _plan(base, [1])
+    run_async(api.control_tick(api.now_utc_exact))
+    assert ("resume", 101) not in api.transport.calls and api.charger_control_assignments()[0][0] == 1
+    print("PASS: Wallbox identity follows the hardware")
+    return 0
+
+
+def _owned_hypervolt_pause():
+    """Start from an acknowledged stop with the next charging window accepted."""
+    base, api, charger = _hypervolt()
+    storage = discovery.hypervolt_stubs._Storage()
+    base.components.register("storage", storage)
+    apply_snapshot(charger, {"release_state": "default"})
+    _plan(base)
+    assert _tick(api) == [(charger.charger_id, True)]
+    apply_snapshot(charger, {"release_state": "released"})
+    _plan(base, [1])
+    return base, api, charger, storage
+
+
+def test_hypervolt_removed():
+    """A successful empty account refresh revokes a live assignment even with a fresh socket."""
+    from hypervolt import CHARGER_LIST_SECONDS
+
+    base, api, charger, _ = _owned_hypervolt_pause()
+    key = charger.charger_id
+    api.transport.calls.clear()
+    api.transport.listed.clear()
+    assert run_async(api.run(CHARGER_LIST_SECONDS, False))
+    assert ("list_chargers",) in api.transport.calls
+    assert not any(call[0] in ("connect", "request") for call in api.transport.calls)
+    assert base.components.coordinator.charger_car("hypervolt", api.discovery_device_id(key)) is None
+    assert key in api.released_by_predbat
+    api.transport.listed.append(key)
+    assert run_async(api.run(CHARGER_LIST_SECONDS, False))
+    assert not _tick(api)
+    _plan(base, [1])
+    assert not _tick(api)
+    apply_snapshot(charger, {"release_state": "released"})
+    assert _tick(api) == [(key, False)]
+    print("PASS: a removed Hypervolt waits for membership, a new plan and fresh permission")
+    return 0
+
+
+def test_hypervolt_new_pause():
+    """Two changes between ticks can supersede a stop even if the final reading is still released."""
+    from hypervolt import HypervoltTransport
+
+    base, api, charger, storage = _owned_hypervolt_pause()
+    socket = HypervoltTransport(base.log, "", "")
+    socket.chargers[charger.charger_id] = charger
+    for state in ("default", "released"):
+        socket.on_message(charger.charger_id, "sync.snapshot", {"release_state": state})
+    assert not _tick(api)
+    assert not next(iter(storage.data.values()))["released"]
+    assert not api.released_by_predbat
+    print("PASS: a newer Hypervolt pause replaces Predbat's stop between ticks")
+    return 0
+
+
+def test_hypervolt_deferred_release():
+    """Withdraw the plan while saving a release. No request went out, so another plan can retry it."""
+    base, api, charger, storage = _owned_hypervolt_pause()
+    save = storage.save
+
+    async def interrupt(*args):
+        """Start a calculation during the last save before the command."""
+        await save(*args)
+        base.components.coordinator.begin_car_plan()
+
+    with mock.patch.object(storage, "save", interrupt):
+        assert not _tick(api)
+    assert next(iter(storage.data.values()))["released"] == [charger.charger_id]
+    _plan(base, [1])
+    assert _tick(api) == [(charger.charger_id, False)]
+    assert not _tick(api)
+    print("PASS: a deferred Hypervolt release retries only after a fresh plan")
+    return 0
+
+
+def test_hypervolt_hold_ownership():
+    """A pause before the hold sends its own stop belongs to someone else."""
+    base, api, charger = _hypervolt()
+    base.args["car_charging_cancel_for_export"] = True
+    apply_snapshot(charger, {"release_state": "default"})
+    _plan(base, cancelled=[1])
+    assert not _tick(api)
+    assert charger.charger_id in api.charger_control_force_holds
+    apply_snapshot(charger, {"release_state": "released"})
+    assert not _tick(api)
+    base.args["car_charging_cancel_for_export"] = False
+    _plan(base, [1])
+    assert not _tick(api)
+    assert charger.charger_id not in api.charger_control_force_holds
+    print("PASS: a Hypervolt hold never resumes a stop it did not send")
+    return 0
+
+
+def test_hypervolt_hold_restart():
+    """A saved export hold may undo a confirmed stop after restart unless newer permission superseded it."""
+    for changed in (False, True):
+        base, api, charger = _hypervolt()
+        storage = discovery.hypervolt_stubs._Storage()
+        base.components.register("storage", storage)
+        base.args["car_charging_cancel_for_export"] = True
+        apply_snapshot(charger, {"release_state": "default"})
+        _plan(base, cancelled=[1])
+        assert not _tick(api)
+        assert _tick(api) == [(charger.charger_id, True)]
+        apply_snapshot(charger, {"release_state": "released"})
+        assert not _tick(api)
+        if changed:
+            apply_snapshot(charger, [{"release_state": "default"}, {"release_state": "released"}])
+            assert not _tick(api)
+        base, api, charger = _hypervolt()
+        base.components.register("storage", storage)
+        run_async(api.load_control_state())
+        _plan(base, [1])
+        assert _tick(api) == ([] if changed else [(charger.charger_id, False)])
+    print("PASS: a Hypervolt export hold releases only its own stop after restart")
+    return 0
+
+
+def test_dispatch_confirmation():
+    """A retained forecast or a different period cannot confirm the discount. Merged slots keep their independent part."""
+    from tests.test_kraken import make_kraken_api
+
+    base, api, charger = _hypervolt()
+    coordinator = base.components.coordinator
+    supplier = make_kraken_api()
+    supplier.base, supplier.args, supplier.local_tz = base, base.args, base.local_tz
+    supplier.intelligent_devices = {"ev-1": {}}
+    base.args["octopus_intelligent_slot"] = [supplier.get_entity_name("binary_sensor", "intelligent_dispatch_1")]
+    charger.release_state = "default"
+    _plan(base)
+    assert _tick(api) == [(charger.charger_id, True)]
+    charger.release_state = "released"
+
+    def poll(rows):
+        """The current supplier response can change before the next accepted calculation."""
+        supplier.async_graphql_query = mock.AsyncMock(return_value={"flexPlannedDispatches": rows})
+        run_async(supplier.async_fetch_dispatches())
+
+    def accept():
+        """A newly calculated direct slot remains priced by an earlier held half hour."""
+        generation = _begin(base, [1], discounted=True)
+        base.octopus_slots_planned = {0: supplier.intelligent_devices["ev-1"]["planned_dispatches"]}
+        coordinator.accept_car_plan(generation)
+
+    def dispatch(start, end):
+        """A supplier slot on the control clock."""
+        return [{"start": (base.now_utc + timedelta(minutes=start)).isoformat(), "end": (base.now_utc + timedelta(minutes=end)).isoformat(), "type": "SMART", "energyAddedKwh": 1.1}]
+
+    for rows in ([], dispatch(35, 65), dispatch(-30, -5)):
+        poll(rows)
+        accept()
+        assert not _tick(api), rows
+    poll(dispatch(-1, 25))
+    accept()
+    poll([None])
+    assert not _tick(api), "malformed response reused the previous permission"
+    generation = _begin(base, [1])
+    base.car_charging_slots[1][0]["end"] = 60
+    base.io_adjusted = {minute: True for minute in range(30, 60)}
+    coordinator.accept_car_plan(generation)
+    assert _tick(api) == [(charger.charger_id, False)]
+    print("PASS: withdrawn and malformed dispatches, billing periods and combined independent tariffs")
+    return 0
+
+
+def test_octopus_confirmation():
+    """An Octopus smart charge can keep its forecast through a replan without confirming a new start."""
+    from octopus import OctopusAPI
+
+    base, api, charger = _hypervolt()
+    coordinator = base.components.coordinator
+    supplier = OctopusAPI(base, key="test", account_id="test", automatic=False)
+    supplier.async_get_vehicle_catalogue = mock.AsyncMock(return_value={})
+    supplier.get_intelligent_completed_dispatches = mock.Mock(return_value=[])
+    base.args["octopus_intelligent_slot"] = [supplier.get_entity_name("binary_sensor", "intelligent_dispatch", index="1")]
+    charger.release_state = "default"
+    _plan(base)
+    assert _tick(api) == [(charger.charger_id, True)]
+    charger.release_state = "released"
+    active = [{"start": (base.now_utc - timedelta(minutes=1)).isoformat(), "end": (base.now_utc + timedelta(minutes=25)).isoformat(), "type": "SMART", "energyAddedKwh": 1.1}]
+
+    def poll(rows):
+        """Check the dispatch permission while the next GraphQL request is waiting."""
+
+        async def query(query, context, **kwargs):
+            """Script a live smart charge whose supplier replans or fails to return dispatches."""
+            if context == "get-intelligent-devices":
+                return {"devices": [{"id": "ev-1", "status": {"current": "LIVE"}, "deviceType": "ELECTRIC_VEHICLES", "__typename": "SmartFlexVehicle"}]}
+            if context == "get-intelligent-dispatches":
+                return {"devices": [{"id": "ev-1", "status": {"currentState": "SMART_CONTROL_IN_PROGRESS"}}], "flexPlannedDispatches": rows}
+            assert context == "get-intelligent-settings"
+            if coordinator.car_plan is not None:
+                assert bool(api.charger_control_plan(1, charger.charger_id, charger)[0]) == (rows == active)
+            return {"devices": [{"id": "ev-1", "status": {"isSuspended": False}}]}
+
+        supplier.async_graphql_query = query
+        supplier.intelligent_devices = run_async(supplier.async_get_intelligent_devices("test", "meter"))
+        return supplier.intelligent_devices["ev-1"]["planned_dispatches"]
+
+    generation = _begin(base, [1], discounted=True)
+    base.octopus_slots_planned = {0: poll(active)}
+    coordinator.accept_car_plan(generation)
+    assert poll([]) and not _tick(api)
+    assert poll(active)
+    assert poll(None) and not _tick(api)
+    assert poll(active)
+    future = [dict(active[0], start=(base.now_utc + timedelta(minutes=m)).isoformat(timespec="microseconds"), end=(base.now_utc + timedelta(minutes=m + 30)).isoformat(timespec="microseconds")) for m in (60, 30)]
+    assert len(poll(future)) == 2 and not _tick(api)
+    assert poll(active) and _tick(api) == [(charger.charger_id, False)]
+    print("PASS: Octopus replanning, dispatch failure during settings fetch and confirmed recovery")
     return 0

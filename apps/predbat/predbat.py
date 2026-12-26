@@ -2212,6 +2212,11 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
 
             # Check type
             if name in self.args:
+                if "max_entries" in spec and (not isinstance(self.args[name], list) or len(self.args[name]) > spec["max_entries"]):
+                    self.arg_errors[name] = "Expected a list of at most {} entries".format(spec["max_entries"])
+                    self.log("Warn: Validation of apps.yaml: {} {}".format(name, self.arg_errors[name]))
+                    errors += 1
+                    continue
                 value = self.get_arg(name, indirect=False)
                 expected_types = expected_type.split("|")
                 allowed = spec.get("allowed", None)

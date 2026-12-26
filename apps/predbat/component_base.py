@@ -336,6 +336,10 @@ class ComponentBase(ABC):
         """
         Set a configuration argument in the base system.
         """
+        if arg == "octopus_intelligent_slot" and self.explicit_car_chargers and value != self.base.args.get(arg):
+            coordinator = self._coordinator()
+            if coordinator:
+                return coordinator.set_car_dispatches(value)
         return self.base.set_arg(arg, value)
 
     def expose_config(self, name, value, **kwargs):

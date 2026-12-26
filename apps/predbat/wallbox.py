@@ -887,9 +887,9 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             if self.held_by_lock(charger):
                 return
             if self.charger_control_explicit and not turn_on:
-                self.paused_by_predbat.discard(charger.charger_id)
-                self.schedule_pending.discard(charger.charger_id)
-                await self.charger_control_end_force_hold(charger.charger_id, "the individual switch was used")
+                self.paused_by_predbat.discard(self.control_key(charger))
+                self.schedule_pending.discard(self.control_key(charger))
+                await self.charger_control_end_force_hold(self.control_key(charger), "the individual switch was used")
                 await self.charger_control_save()
             self.log("Info: wallbox: {} charging on {}".format("resuming" if turn_on else "pausing", charger.name))
             if turn_on:
@@ -904,7 +904,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             await self.transport.set_ocpp_mode(self.api_id(charger), turn_on)
             if turn_on:
                 # The user has handed the charger back to its backend, so a hold for an export must not take it off again
-                await self.charger_control_end_force_hold(charger.charger_id, "the OCPP switch was turned on")
+                await self.charger_control_end_force_hold(self.control_key(charger), "the OCPP switch was turned on")
 
     @writes
     async def number_event_handler(self, entity_id, value):
@@ -1004,9 +1004,21 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             # Owed by a force hold restored alongside, whose hand-back goes on to send it
             self.force_schedule_pending.update(str(charger_id) for charger_id in force_schedule)
 
+    def control_key(self, charger):
+        """Keep a stop with the Discovery identity, even when a Wallbox account id gets reused."""
+        return self.discovery_device_id(charger.charger_id) if self.charger_control_explicit else charger.charger_id
+
+    def charger_control_check(self, car_n, key, handle, charge):
+        """An operator can pause the charger while authentication or a retry is waiting."""
+        super().charger_control_check(car_n, key, handle, charge)
+        if self.chargers.get(handle.charger_id) is not handle or self.control_key(handle) != key:
+            raise ChargerControlDeferred()
+        if charge is not False and (self.switch_event_handler, "switch." + self.entity_prefix(handle.charger_id) + "_charging", "turn_off") in self.queued_events:
+            raise ChargerControlDeferred()
+
     def charger_control_chargers(self):
         """The chargers that have been read, in car order."""
-        return [(charger.charger_id, charger) for charger in self.ordered_chargers()]
+        return [(self.control_key(charger), charger) for charger in self.ordered_chargers()]
 
     def charger_control_car_count(self):
         """One car per charger, used only when discovery is not giving the chargers their cars."""
@@ -1014,7 +1026,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
 
     def charger_control_device_id(self, key, handle):
         """The charger's device_id as build_discovery() reports it."""
-        return self.discovery_device_id(key)
+        return self.discovery_device_id(handle.charger_id)
 
     def charger_control_unplugged(self, charger):
         """Does the charger positively say there is no car - not Disconnected, which is also a charger dropping off Wallbox's cloud."""
@@ -1048,23 +1060,28 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         waiting on the car, and resume does nothing for either; a charger that later starts charging
         outside a window reads as drifted and is paused then.
         """
+        key = self.control_key(charger)
         if charge and charger.paused:
-            if self.charger_control_explicit and charger.charger_id not in self.paused_by_predbat:
+            if self.charger_control_explicit and key not in self.paused_by_predbat:
                 raise ChargerControlDeferred()
             self.log("Info: wallbox: resuming {} for car {}".format(charger.name, car_n))
             await self.transport.resume(self.api_id(charger))
-            if charger.charger_id in self.paused_by_predbat:
+            if key in self.paused_by_predbat:
                 # Predbat's pause is undone, so a later one by the user is not Predbat's to resume
-                self.paused_by_predbat.discard(charger.charger_id)
+                self.paused_by_predbat.discard(key)
                 await self.charger_control_save()
         elif not charge and charger.charging:
             self.log("Info: wallbox: pausing {} for car {}".format(charger.name, car_n))
-            # Recorded and stored before it is sent: a pause whose reply is lost may still have been applied
-            if charger.charger_id not in self.paused_by_predbat:
-                self.paused_by_predbat.add(charger.charger_id)
+            # Keep legacy write-ahead handling for automatic numbering. With assignments
+            # a deferred or unanswered request must never authorise a later resume.
+            if not self.charger_control_explicit and key not in self.paused_by_predbat:
+                self.paused_by_predbat.add(key)
                 await self.charger_control_save()
             check_charger_command()
             await self.transport.pause(self.api_id(charger))
+            if self.charger_control_explicit and key not in self.paused_by_predbat:
+                self.paused_by_predbat.add(key)
+                await self.charger_control_save()
 
     @writes
     async def charger_control_release_one(self, charger, charge):
@@ -1077,8 +1094,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         A charger that cannot be read, or reports Updating, Error, Unknown, Disconnected or locked with a
         car, is deferred: it stays held for the next poll.
         """
-        charger_id = charger.charger_id
-        if charger_id in self.stale_ids:
+        charger_id = self.control_key(charger)
+        if charger.charger_id in self.stale_ids:
             raise ChargerControlDeferred()
         if charger.status_id in EMPTY_STATUS_IDS:
             # No car, so nothing is owed
@@ -1138,8 +1155,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         paused - so the first time it is to be paused, that is recorded and returned to be saved, and the pause goes
         out on the next call, for the same reason the OCPP record is saved before the switch.
         """
-        charger_id = charger.charger_id
-        if charger_id in self.stale_ids:
+        charger_id = self.control_key(charger)
+        if charger.charger_id in self.stale_ids:
             raise ChargerControlDeferred()
         if not isinstance(saved, dict) or "ocpp" not in saved:
             saved = {"ocpp": charger.ocpp}
@@ -1151,10 +1168,12 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         if saved["ocpp"] and charger.ocpp:
             await self.force_switch_ocpp(charger, False)
         elif charger.charging:
-            if not saved["ocpp"] and not saved.get("paused_by_hold"):
+            if not self.charger_control_explicit and not saved["ocpp"] and not saved.get("paused_by_hold"):
                 return dict(saved, paused_by_hold=True)
             try:
                 await self.transport.pause(self.api_id(charger))
+                if self.charger_control_explicit and not saved["ocpp"]:
+                    return dict(saved, paused_by_hold=True)
             except WallboxStateError as exc:
                 if charger_id not in self.force_pause_refused:
                     self.force_pause_refused.add(charger_id)
@@ -1192,8 +1211,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             return
         if not saved.get("paused_by_hold"):
             return
-        charger_id = charger.charger_id
-        if charger_id in self.stale_ids:
+        charger_id = self.control_key(charger)
+        if charger.charger_id in self.stale_ids:
             raise ChargerControlDeferred()
         if charger.status_id in EMPTY_STATUS_IDS:
             # No car, so nothing is owed
@@ -1229,7 +1248,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             return False
         if not saved.get("paused_by_hold"):
             return True
-        return not charger.paused and charger.charger_id not in self.force_schedule_pending
+        return not charger.paused and self.control_key(charger) not in self.force_schedule_pending
 
 
 def print_charger_table(chargers):  # pragma: no cover

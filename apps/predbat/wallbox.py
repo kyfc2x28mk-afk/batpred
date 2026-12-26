@@ -1026,7 +1026,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
 
     def charger_control_device_id(self, key, handle):
         """The charger's device_id as build_discovery() reports it."""
-        return self.discovery_device_id(handle.charger_id)
+        return self.discovery_device_id(handle.charger_id if handle is not None else key)
 
     def charger_control_unplugged(self, charger):
         """Does the charger positively say there is no car - not Disconnected, which is also a charger dropping off Wallbox's cloud."""

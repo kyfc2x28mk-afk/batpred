@@ -61,9 +61,99 @@ def place_chargers(sources: list[dict]) -> dict:
     return placement
 
 
+def assign_cars(placement, choices, reserved, known):
+    """Number the active records after the usual completeness and serial checks.
+
+    An unresolved choice reserves its position and prevents guessing with the spare chargers. Do not
+    give an unanswered charger a negative answer either: that would tell it to release a held car.
+    """
+    warnings = []
+    available = placement["cars"] + placement["over_limit"]
+    placement["cars"], placement["over_limit"] = [], []
+    if not isinstance(choices, list) or len(choices) > PREDBAT_MAX_CARS:
+        return ["car_charger must be a list of at most {} entries".format(PREDBAT_MAX_CARS)]
+    positions = {}
+    free = []
+    # Count a device still waiting for its entities too: a bare name cannot distinguish it from its peer.
+    reported = available + placement["waiting"] + placement["standby"]
+    for car in range(PREDBAT_MAX_CARS):
+        choice = choices[car] if car < len(choices) else None
+        if isinstance(choice, str):
+            choice = choice.strip()
+        if choice in (None, ""):
+            if car not in reserved:
+                free.append(car)
+            continue
+        if choice == "none":
+            continue
+        matches = [item for item in reported if choice in (item["source"], item["device_id"])]
+        if len(matches) != 1 or matches[0] not in available:
+            warnings.append("car_charger car {} needs one available charger. Check its id on Discovery".format(car))
+            continue
+        entry = matches[0]
+        if entry["source"] == "ohme" and car != 0:
+            warnings.append("car_charger: Ohme supplies settings for car 0 only")
+            continue
+        if choice == entry["source"] and known.get(choice, entry["device_id"]) != entry["device_id"]:
+            warnings.append("car_charger car {} has a different charger. Set its full Discovery id".format(car))
+            continue
+        positions.setdefault(entry["device_id"], []).append(car)
+
+    for entry in available:
+        requested = positions.get(entry["device_id"], [])
+        if len(requested) > 1:
+            warnings.append("car_charger: cars {} name the same charger. Use a different id for each".format(requested))
+        elif requested:
+            placement["cars"].append(dict(entry, car=requested[0]))
+    if not warnings:
+        for entry in available:
+            if entry["device_id"] in positions:
+                continue
+            if entry["source"] == "ohme" and 0 not in free:
+                warnings.append("car_charger: Ohme needs car 0 free")
+            elif free:
+                placement["cars"].append(dict(entry, car=free.pop(0)))
+            else:
+                placement["over_limit"].append(entry)
+    placement["cars"].sort(key=lambda entry: entry["car"])
+    placement["count"] = max(len(choices), placement["cars"][-1]["car"] + 1 if placement["cars"] else 0)
+    return warnings
+
+
+def reserved_cars(slots, baseline):
+    """Keep automatic choices out of supplier positions and cars wired by hand."""
+    reserved = {n for n, slot in enumerate(_as_list(slots)) if slot and not str(slot).startswith("re:")}
+    for setting in CAR_SETTINGS:
+        reserved.update(n for n, value in enumerate(_as_list(baseline.get(setting))) if value)
+    return reserved
+
+
+def assigned_car_settings(placement, baseline, num_cars):
+    """Fill gaps at the assigned index only. Leave missing entries in place, including before energy-only records."""
+    count = min(PREDBAT_MAX_CARS, max(placement.get("count", 0), _as_int(num_cars)))
+    desired = {}
+    for setting in CAR_SETTINGS:
+        manual = _as_list(baseline.get(setting))
+        discovered = {entry["car"]: entry["entities"][setting] for entry in placement["cars"]}
+        values = []
+        for car in range(count):
+            value = manual[car] if car < len(manual) else None
+            # An old positional list may name a now relocated charger. Do not count it under its old car too.
+            if value in (None, "") or value in discovered.values():
+                value = discovered.get(car)
+            values.append(None if setting in ENERGY_SETTINGS and value in values else value)
+        if setting in ENERGY_SETTINGS:
+            for value in manual[count:] + [entry["entities"].get(setting) for entry in placement["energy_only"]]:
+                if value and value not in values:
+                    values.append(value)
+        if any(value not in (None, "") for value in values):
+            desired[setting] = values
+    return desired
+
+
 def car_map(placement: dict) -> dict[str, int]:
     """{device_id: car number} for every charger given a car."""
-    return {entry["device_id"]: number for number, entry in enumerate(placement["cars"])}
+    return {entry["device_id"]: entry.get("car", number) for number, entry in enumerate(placement["cars"])}
 
 
 def kept_settings(placement: dict, sources: list[dict], raw: dict, resolved: dict, desired: dict) -> frozenset:
@@ -141,7 +231,7 @@ def same_setting(value, desired: list) -> bool:
 
 def desired_num_cars(placement: dict, live) -> int | None:
     """The num_cars to set: the number of chargers with a car when that is more than the live value, else None to leave it alone."""
-    count = len(placement["cars"])
+    count = placement.get("count", len(placement["cars"]))
     return count if count > _as_int(live) else None
 
 

@@ -3461,6 +3461,11 @@ class OctopusAPI(ComponentBase):
                 planned = sorted([x for x in planned if x.get("start")], key=lambda x: parse_date_time(x.get("start")))
                 completed = sorted([x for x in completed if x.get("start")], key=lambda x: parse_date_time(x.get("start")))
 
+                if self.explicit_car_chargers and self._coordinator():
+                    entity = self.get_entity_name("binary_sensor", "intelligent_dispatch", index=self.device_id_to_index_suffix(IntelligentdeviceID))
+                    fresh = isinstance((dispatch_result or {}).get("flexPlannedDispatches"), list)
+                    self._coordinator().observe_dispatch(entity, planned if fresh else None, self.now_utc_exact)
+
                 # Prune completed dispatches for results older than 5 days
                 completed = [x for x in completed if x.get("start") and parse_date_time(x.get("start")) > self.now_utc_exact - timedelta(days=5)]
                 # Store results

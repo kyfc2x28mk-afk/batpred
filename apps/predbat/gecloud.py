@@ -20,7 +20,7 @@ import pytz
 from datetime import timedelta, datetime, timezone
 from utils import str2time, dp1, dp2, dp4, givenergy_model_is_hybrid
 from const import GE_CLOUD_STATUS_POLL_MINUTES, GE_CLOUD_STATUS_POLL_MINUTES_ALLOWED, PREDICT_STEP
-from car_charger_control import CarChargerControl, parse_control_setting
+from car_charger_control import CarChargerControl, check_charger_command, parse_control_setting
 from predbat_metrics import record_api_call
 import asyncio
 import math
@@ -3547,6 +3547,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin, EMSLoadReset):
         self.evc_start_skipped.discard(uuid)
         command = EVC_COMMAND_START if charge else EVC_COMMAND_STOP
         self.log("GECloud: Sending {} to EV charger {} for car {}".format(command, self.evc_device[uuid]["serial_number"], car_n))
+        check_charger_command()
         if await self.async_send_evc_command(uuid, command, {}) is None:
             raise EVCCommandFailed("{} was not accepted by EV charger {}".format(command, self.evc_device[uuid]["serial_number"]))
 
@@ -4069,6 +4070,7 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin, EMSLoadReset):
         data = None
         for retry in range(RETRIES):
             try:
+                check_charger_command()
                 data = await self.async_get_inverter_data(
                     GE_API_EVC_SEND_COMMAND,
                     uuid=uuid,
@@ -5586,6 +5588,8 @@ class GECloudDirect(ComponentBase, CarChargerControl, OAuthMixin, EMSLoadReset):
             return {}
         key = self.access_token if oauth else self.api_key
 
+        if endpoint == GE_API_EVC_SEND_COMMAND:
+            check_charger_command()
         # Increment request counter
         self.requests_total += 1
         url = GE_API_URL + path

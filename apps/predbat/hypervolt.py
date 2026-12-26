@@ -33,7 +33,7 @@ from typing import Callable, Optional, Union
 
 import aiohttp
 
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, check_charger_command, ChargerControlDeferred, parse_control_setting
 from component_base import ComponentBase, new_http_session, writes
 from coordinator import charger_with_stub_car
 from predbat_metrics import record_api_call
@@ -185,6 +185,7 @@ class HypervoltCharger:
     lock_state: Optional[str] = None
     # Epoch seconds of the last message from either socket
     last_message: float = 0.0
+    permission_at: float = 0.0
 
 
 def apply_snapshot(charger, items):
@@ -198,6 +199,7 @@ def apply_snapshot(charger, items):
             continue
         if item.get("release_state") in RELEASE_STATES:
             charger.release_state = item["release_state"]
+            charger.permission_at = time.time()
         if item.get("lock_state") in LOCK_STATES:
             charger.lock_state = item["lock_state"]
         if "max_current" in item:
@@ -902,6 +904,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         self.api_2_noted = set()
         # Chargers Predbat stopped and still owes a release
         self.released_by_predbat = set()
+        self.manual_pauses = set()
         self.control_state_loaded = False
         # The force hold part of the last document saved, so charger_control_save() only writes when it changes
         self.force_state_saved = {}
@@ -1128,6 +1131,10 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
 
     async def switch_event(self, entity_id, service):
         """Queue a switch service call for the run loop."""
+        if self.charger_control_explicit and service == "turn_off" and entity_id.endswith("_charging"):
+            charger = self.charger_for_entity(entity_id)
+            if charger:
+                self.manual_pauses.add(charger.charger_id)
         self.queued_events.append((self.switch_event_handler, entity_id, service))
 
     async def number_event(self, entity_id, value):
@@ -1158,8 +1165,18 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if not charger or not entity_id.endswith("_charging"):
             return
         charge = service == "turn_on"
+        if self.charger_control_explicit:
+            # A manual decision supersedes both kinds of automatic stop, even on the same charger.
+            self.forget(charger)
+            if not charge:
+                self.manual_pauses.add(charger.charger_id)
+            await self.charger_control_end_force_hold(charger.charger_id, "the individual switch was used")
+            await self.save_control_state()
         self.log("Info: hypervolt: {} charging on {}".format("allowing" if charge else "stopping", charger.name or charger.charger_id))
         await self.send_command(charger, release_command(charge))
+        if self.charger_control_explicit and charge:
+            self.manual_pauses.discard(charger.charger_id)
+            await self.save_control_state()
 
     @writes
     async def number_event_handler(self, entity_id, value):
@@ -1272,6 +1289,9 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.charger_control_enabled = bool(saved["control_enabled"])
         if isinstance(saved.get("released"), list):
             self.released_by_predbat.update(str(charger_id) for charger_id in saved["released"])
+        if self.charger_control_explicit and isinstance(saved.get("manual_pauses"), list):
+            self.manual_pauses.update(str(key) for key in saved["manual_pauses"])
+            self.released_by_predbat.difference_update(self.manual_pauses)
         # Holds for a slot cancelled for an export, so one under way at a restart is still handed back
         self.charger_control_restore_force_holds(saved.get("force_holds"))
         self.charger_control_restore_force_hold_ended(saved.get("force_hold_ended"))
@@ -1282,6 +1302,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             self.control_state_dirty = False
             return True
         state = {"control_enabled": self.charger_control_enabled, "released": sorted(self.released_by_predbat)}
+        if self.manual_pauses:
+            state["manual_pauses"] = sorted(self.manual_pauses)
         # As charger_control_save() writes them, and only while there is one, so the document is unchanged otherwise
         force_state = self.force_hold_state()
         state.update(force_state)
@@ -1366,12 +1388,36 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             return False
         return charger.release_state != ("default" if charge else "released")
 
+    async def check_release(self, charger):
+        """Check permission independently of power updates. A snapshot request is not an acknowledgement."""
+        if not self.charger_control_explicit:
+            return
+        check_charger_command()
+        if charger.charger_id in self.manual_pauses or not self.charger_control_told(charger.charger_id, charger):
+            raise ChargerControlDeferred()
+        if charger.release_state is None or not 0 <= time.time() - charger.permission_at <= STALE_SECONDS:
+            await self.transport.probe(charger.charger_id)
+            raise ChargerControlDeferred()
+        if charger.charger_id in self.released_by_predbat:
+            # Consume the claim before sending. A lost reply cannot justify a later repeat over a manual pause.
+            self.forget(charger)
+            if not await self.save_control_state():
+                raise ChargerControlDeferred()
+            check_charger_command()
+            if charger.charger_id in self.manual_pauses:
+                raise ChargerControlDeferred()
+
     @writes
     async def charger_control_send(self, charger, charge, car_n):
         """Let the charger charge, or stop it. A charger already in that state is sent nothing."""
         name = charger.name or charger.charger_id
         if charge:
+            if self.charger_control_explicit and charger.charger_id not in self.released_by_predbat and charger.release_state != "default":
+                # An observed pause is not evidence that we own it.
+                raise ChargerControlDeferred()
             if charger.release_state != "default":
+                await self.check_release(charger)
+                self.charger_control_check(car_n, charger.charger_id, charger, True)
                 self.log("Info: hypervolt: allowing {} to charge for car {}".format(name, car_n))
                 await self.send_command(charger, release_command(True))
             self.forget(charger)
@@ -1381,6 +1427,23 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
             return
         self.log("Info: hypervolt: stopping {} for car {}".format(name, car_n))
         # Recorded and stored before it is sent: a stop whose reply is lost may still have been applied
+        if self.charger_control_explicit:
+            # A timeout cannot grant release rights. An ambiguous stop needs individual recovery.
+            self.forget(charger)
+            if self.control_state_dirty and not await self.save_control_state():
+                raise ChargerControlDeferred()
+            # A stale "default" may hide a newer user pause. Stop an active charge for protection,
+            # but never earn a future release from that uncertain starting point.
+            known = charger.release_state == "default" and 0 <= time.time() - charger.permission_at <= STALE_SECONDS
+            if not known and not charger.charging:
+                await self.transport.probe(charger.charger_id)
+                raise ChargerControlDeferred()
+            self.charger_control_check(car_n, charger.charger_id, charger, False)
+            await self.send_command(charger, release_command(False))
+            if known and charger.charger_id not in self.manual_pauses:
+                self.released_by_predbat.add(charger.charger_id)
+                await self.save_control_state()
+            return
         if charger.charger_id not in self.released_by_predbat:
             self.released_by_predbat.add(charger.charger_id)
             await self.save_control_state()
@@ -1402,8 +1465,11 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
                 return
         if charger.charger_id in self.released_by_predbat and charger.release_state != "default":
             # Even when unplugged: whether a stop survives the cable coming out is not known
-            self.log("Info: hypervolt: releasing {}".format(charger.name or charger.charger_id))
-            await self.send_command(charger, release_command(True))
+            # settle_released() can also reach this path directly, before the shared control tick.
+            with self.charger_control_request(charger.charger_id, charger):
+                await self.check_release(charger)
+                self.log("Info: hypervolt: releasing {}".format(charger.name or charger.charger_id))
+                await self.send_command(charger, release_command(True))
         self.forget(charger)
 
     @writes
@@ -1456,6 +1522,7 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         if is_stale(charger, time.time()):
             raise ChargerControlDeferred()
         if charger.release_state == "released":
+            await self.check_release(charger)
             self.log("Info: hypervolt: letting {} charge again after its hold for an export".format(charger.name or charger.charger_id))
             await self.send_command(charger, release_command(True))
 
@@ -1512,6 +1579,8 @@ class HypervoltAPI(ComponentBase, CarChargerControl):
         """
         try:
             await action
+        except ChargerControlDeferred:
+            return
         except HypervoltRefusedError as exc:
             if not self.refusal_warned:
                 self.log("Warn: hypervolt: charge control refused: {}. Monitoring continues".format(exc))

@@ -39,7 +39,7 @@ from coordinator import charger_with_stub_car
 from mock_base import CoordinatorHarness, MockBase
 from predbat_metrics import record_api_call
 from utils import CAR_PLAN_TIME_FORMAT
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, check_charger_command, ChargerControlDeferred, parse_control_setting
 
 WALLBOX_AUTH_URL = "https://user-api.wall-box.com/"
 WALLBOX_API_URL = "https://api.wall-box.com/"
@@ -334,6 +334,8 @@ class WallboxTransport:
         """
         try:
             async with self._session_factory() as session:
+                if write:
+                    check_charger_command()
                 async with session.request(method, url, headers=headers, json=body, timeout=aiohttp.ClientTimeout(total=API_TIMEOUT)) as response:
                     status = response.status
                     if status == 429:
@@ -884,6 +886,11 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         if entity_id.endswith("_charging"):
             if self.held_by_lock(charger):
                 return
+            if self.charger_control_explicit and not turn_on:
+                self.paused_by_predbat.discard(charger.charger_id)
+                self.schedule_pending.discard(charger.charger_id)
+                await self.charger_control_end_force_hold(charger.charger_id, "the individual switch was used")
+                await self.charger_control_save()
             self.log("Info: wallbox: {} charging on {}".format("resuming" if turn_on else "pausing", charger.name))
             if turn_on:
                 await self.transport.resume(self.api_id(charger))
@@ -1042,6 +1049,8 @@ class WallboxAPI(ComponentBase, CarChargerControl):
         outside a window reads as drifted and is paused then.
         """
         if charge and charger.paused:
+            if self.charger_control_explicit and charger.charger_id not in self.paused_by_predbat:
+                raise ChargerControlDeferred()
             self.log("Info: wallbox: resuming {} for car {}".format(charger.name, car_n))
             await self.transport.resume(self.api_id(charger))
             if charger.charger_id in self.paused_by_predbat:
@@ -1054,6 +1063,7 @@ class WallboxAPI(ComponentBase, CarChargerControl):
             if charger.charger_id not in self.paused_by_predbat:
                 self.paused_by_predbat.add(charger.charger_id)
                 await self.charger_control_save()
+            check_charger_command()
             await self.transport.pause(self.api_id(charger))
 
     @writes

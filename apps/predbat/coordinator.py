@@ -36,9 +36,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from bindings import BINDING_SETTINGS, COMPACT_SETTINGS, LIMITED_SETTINGS, SUMMED_SETTINGS, build_bindings, limit_messages, replay_bindings, slot_map, slot_value
-from car_bindings import CAR_SETTINGS, ENERGY_SETTINGS, car_map, desired_car_settings, desired_num_cars, hand_wired_entries, hand_wired_note, kept_settings, place_chargers, same_setting
+from car_bindings import CAR_SETTINGS, ENERGY_SETTINGS, assign_cars, assigned_car_settings, reserved_cars, car_map, desired_car_settings, desired_num_cars, hand_wired_entries, hand_wired_note, kept_settings, place_chargers, same_setting
 from component_base import note_apps_yaml_override
-from const import PREDBAT_MAX_CARS
+from const import PREDBAT_MAX_CARS, RUN_EVERY
 from utils import is_secret_key
 
 SCHEMA_VERSION = 2
@@ -536,6 +536,10 @@ class Coordinator:
         # can change what a car list says, so nothing is said about the entries in apps.yaml
         self.car_notes_ready = False
         self.car_answers = {}
+        self.named_chargers = {}
+        self.dispatch_observations = {}
+        self.car_generation = 0
+        self.car_plan = None
         self.warned = set()
         # The error each configuration pass last failed with, by pass name, until it next works: an integration that has
         # not been told its charger's car opts in again every cycle, and each one runs a pass
@@ -635,6 +639,86 @@ class Coordinator:
             if not any(record["device_id"] == device_id for record in records):
                 return None
             return self.car_answers.get((component_name, device_id))
+
+    def begin_car_plan(self):
+        """Discard the last start permission before even the first provisional slot is published."""
+        with self.configure_lock:
+            self.car_plan = None
+            return self.car_generation, self._dispatch_entities()
+
+    def accept_car_plan(self, generation):
+        """Take only final positive windows. A restart, failed cycle or change of wiring needs another plan."""
+        base = self.base
+        if not base.plan_valid or self.car_pass_failed():
+            return
+        windows = {}
+        for car, slots in enumerate(base.car_charging_slots[: base.num_cars]):
+            live, cancelled, discounted = [], [], []
+            for slot in slots:
+                start, end = slot["start"], slot["end"]
+                window = (base.plan_local_stamp(start), base.plan_local_stamp(end))
+                if (start, end) in base.car_cancelled_for_export.get(car, ()):
+                    cancelled.append(window)
+                elif slot["kwh"] > 0:
+                    live.append(window)
+                    if any(base.io_adjusted.get(minute) for minute in range(start, end)):
+                        discounted.append(window)
+            windows[car] = (live, cancelled, discounted)
+        entities = self._dispatch_entities()
+        with self.lock:
+            if (self.car_generation, entities) == generation:
+                self.car_plan = (windows, entities, copy.deepcopy(base.octopus_slots_planned or {}), base.now_utc + timedelta(minutes=2 * RUN_EVERY))
+
+    def observe_dispatch(self, entity, planned, now):
+        """Remember a supplier reply before publishing it. A failed query can keep the forecast, but cannot confirm a discount."""
+        with self.lock:
+            self.dispatch_observations[entity] = (copy.deepcopy(planned), now + timedelta(minutes=RUN_EVERY))
+
+    def _dispatch_current(self, entities, planned, now):
+        """Do the dispatches used for pricing still agree with the supplier? Ignore trimming of an active slot."""
+        from octopus import dispatch_slots_signature
+
+        for car, entity in enumerate(entities):
+            if not entity:
+                continue
+            observed = self.dispatch_observations.get(entity)
+            if observed is None:
+                # Our own cached sensor can predate startup. Wait for the first live query.
+                prefix = "binary_sensor." + self.base.prefix.lower()
+                if entity.startswith((prefix + "_kraken_", prefix + "_octopus_")):
+                    return False
+                current = self.base.car_dispatch_plan(entity)
+            else:
+                current, expiry = observed
+                if now >= expiry:
+                    return False
+            expected = planned.get(car)
+            if current is None or expected is None or not all(isinstance(row, dict) for row in current):
+                return False
+            if dispatch_slots_signature([expected], now, include_energy=False) != dispatch_slots_signature([current], now, include_energy=False):
+                return False
+        return True
+
+    def _dispatch_entities(self):
+        """The live list may have changed since a supplier first reported its devices."""
+        slots = self._read_arg("octopus_intelligent_slot")
+        return [None if str(value).startswith("re:") else value for value in (slots if isinstance(slots, list) else [slots])]
+
+    def charger_windows(self, source, device_id, car, now):
+        """Live and cancelled windows for this binding, or None while it has no accepted decision."""
+        plan = self.car_plan
+        told = self.charger_car(source, device_id)
+        if not plan or self.car_pass_failed() or not told or told[0] != car or car not in plan[0]:
+            return None
+        windows, entities, planned, expiry = plan
+        if entities != self._dispatch_entities() or now >= expiry or not self.base.plan_valid:
+            return None
+        if car < len(entities) and entities[car] and source != "ohme":
+            return None
+        live, cancelled, discounted = windows[car]
+        if discounted and not self._dispatch_current(entities, planned, now):
+            live = [window for window in live if window not in discounted]
+        return (live, cancelled) if plan is self.car_plan else None
 
     def car_pass_failed(self):
         """Whether the last car pass failed and was undone, so the car settings may still name a charger that has gone (see retry_car_pass())."""
@@ -963,9 +1047,25 @@ class Coordinator:
         placement = place_chargers(sources)
         raw = base.args_from_apps_yaml
         baseline = copy.deepcopy(self.car_baseline)
-        # What apps.yaml gives, not the live num_cars, which Octopus or Kraken may have raised for their own cars
-        desired = desired_car_settings(placement, baseline, raw.get("num_cars"))
-        kept = kept_settings(placement, sources, raw, baseline, desired)
+        live = self._read_arg("num_cars")
+        explicit = "car_charger" in raw
+        if explicit:
+            reserved = reserved_cars(self._read_arg("octopus_intelligent_slot"), baseline)
+            warnings = assign_cars(placement, raw["car_charger"], reserved, self.named_chargers)
+            if self.car_notes_ready:
+                for warning in warnings:
+                    self._warn_once(warning)
+            desired = assigned_car_settings(placement, baseline, live)
+            kept = set(self.car_written) - desired.keys()
+            # Revoke the old plan before the first setting changes. A failed pass cannot authorise a start.
+            if placement != self.car_placement or any(not same_setting(args.get(key), value) for key, value in desired.items()):
+                with self.lock:
+                    self.car_generation += 1
+                    self.car_plan = None
+        else:
+            # What apps.yaml gives, not the live num_cars, which Octopus or Kraken may have raised for their own cars
+            desired = desired_car_settings(placement, baseline, raw.get("num_cars"))
+            kept = kept_settings(placement, sources, raw, baseline, desired)
 
         set_arg = self._recording_set_arg(before)
         written = dict(self.car_written)
@@ -985,7 +1085,6 @@ class Coordinator:
                 set_arg(setting, value)
                 written[setting] = copy.deepcopy(value)
 
-        live = self._read_arg("num_cars")
         num_cars = desired_num_cars(placement, live)
         if num_cars is not None:
             set_arg("num_cars", num_cars)
@@ -995,8 +1094,8 @@ class Coordinator:
         self.car_written = written
         if restored:
             self.log("Coordinator: {} {} back to what apps.yaml gives".format(" and ".join(restored), "is" if len(restored) == 1 else "are"))
-        hand_wired = [entry for entry in hand_wired_entries(placement, desired) if entry[0] not in kept] if self.car_notes_ready else []
-        if self.car_notes_ready:
+        hand_wired = [entry for entry in hand_wired_entries(placement, desired) if entry[0] not in kept] if self.car_notes_ready and not explicit else []
+        if self.car_notes_ready and not explicit:
             self._note_car_overrides(raw, desired, kept, restored, {setting for setting, _, _ in hand_wired}, len(placement["cars"]))
         if num_cars is not None and raw.get("num_cars") is not None:
             self._note_once("Coordinator: num_cars raised from {} to {}".format(live, num_cars))
@@ -1058,7 +1157,7 @@ class Coordinator:
         for source in sources:
             for record in source["records"]:
                 key = (source["name"], record["device_id"])
-                if key in waiting:
+                if key in waiting or ("car_charger" in self.base.args_from_apps_yaml and key not in given):
                     continue
                 car = cars[record["device_id"]] if key in given else None
                 old = self.car_answers.get(key)
@@ -1069,6 +1168,11 @@ class Coordinator:
                 if car is not None:
                     changed.append((car, record["device_id"], source["name"]))
         with self.lock:
+            for entry in placement["cars"]:
+                if "car" in entry:
+                    choices = self.base.args_from_apps_yaml["car_charger"]
+                    if entry["car"] < len(choices) and str(choices[entry["car"]]).strip() == entry["source"]:
+                        self.named_chargers[entry["source"]] = entry["device_id"]
             self.car_placement = placement
             self.car_answers = answers
 

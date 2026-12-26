@@ -825,6 +825,8 @@ class GatewayMQTT(ComponentBase):
         if told is None:
             return None
         car, given = told
+        if self.explicit_car_chargers:
+            return car if self._ev_accepted_windows(car) is not None else None
         published = self.base.car_plan_published
         return car if published is not None and published > given else None
 
@@ -874,6 +876,13 @@ class GatewayMQTT(ComponentBase):
             self.expose_config(setting, self._ev_rate_replaced)
         self._ev_rate_written = None
 
+    def _ev_accepted_windows(self, car):
+        """Only Discovery's registered point can follow the accepted plan."""
+        if len(self._configured_ev_chargers) > 1 or (self._last_ev_status and len(self._last_ev_status.ev_chargers) > 1):
+            # A point id in the payload does not guarantee that multi-point firmware honours it.
+            return None
+        return self._coordinator().charger_windows(self.component_name, self._ev_device_id, car, self.now_utc_exact)
+
     def _refresh_ev_windows(self):
         """Re-read the planned windows of the registered charger's car from HA and cache them.
 
@@ -895,6 +904,11 @@ class GatewayMQTT(ComponentBase):
         # Asked before the windows are read, as a plan published in between would not be the one just read
         car = self._ev_planned_car()
         if car is None:
+            return
+        if self.explicit_car_chargers:
+            plan = self._ev_accepted_windows(car)
+            if plan:
+                self._ev_windows, self._ev_windows_car = plan[0], car
             return
         planned = self.get_state_wrapper(f"binary_sensor.{self.prefix}_car_charging_slot" + (f"_{car}" if car else ""), attribute="planned")
         if planned is None:
@@ -1029,6 +1043,10 @@ class GatewayMQTT(ComponentBase):
         """
         if self._ev_control_read_only():
             return False
+        if self.explicit_car_chargers:
+            plan = self._ev_accepted_windows(self._ev_windows_car)
+            if not plan or self._ev_control_cp_id != charge_point_id or in_car_plan_window(plan[0], self.now_utc_exact) != (command["action"] != "RemoteStopTransaction"):
+                return False
         if self.gateway_display_only or not (self._mqtt_client and self._mqtt_connected):
             self.log(f"Warn: GatewayMQTT: Not connected — cannot send EV command {command.get('action')} for '{charge_point_id}'")
             return False

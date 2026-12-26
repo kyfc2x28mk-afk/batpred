@@ -530,6 +530,11 @@ class ComponentBase(ABC):
             return False
         return coordinator.allow_automatic_chargers(self.component_name, **options)
 
+    @property
+    def explicit_car_chargers(self):
+        """Whether this installation opts into one-to-one charger assignments."""
+        return "car_charger" in getattr(self, "args", {})
+
     def discovery_charger_car(self, device_id):
         """(car, when given) for one of this component's chargers, or None when it has not been told (see Coordinator.charger_car())."""
         coordinator = self._coordinator()

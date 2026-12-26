@@ -99,6 +99,7 @@ from const import (
     INVERTER_QUICK_UPDATE_SECONDS,
     DEBUG_ENABLE_MAX_HOURS,
 )
+from car_bindings import CAR_SETTINGS
 from config import APPS_SCHEMA, CONFIG_ITEMS
 import debug_history
 from utils import (
@@ -1755,6 +1756,9 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
             finally:
                 timings[stage] = timings.get(stage, 0.0) + time.perf_counter() - began
 
+        # Discovery may change a car number during calculation. HA slot publication alone is provisional.
+        coordinator = self.components.coordinator if "car_charger" in self.args and self.components else None
+        generation = coordinator.begin_car_plan() if coordinator else None
         plan = timed("plan_s", self.plan_once, scheduled=scheduled, plan_at=plan_at)
         if plan is None:
             return None
@@ -1794,6 +1798,8 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
 
         bookkeeping = scheduled if scheduled_bookkeeping is None else scheduled_bookkeeping
         timed("execute_s", self._post_run_bookkeeping, status, status_extra, bookkeeping, recompute)
+        if coordinator:
+            coordinator.accept_car_plan(generation)
         return {"recomputed": recompute, "executed": True}
 
     def update_savings_totals(self, scheduled):
@@ -2298,6 +2304,8 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
                             if required_entries is not None and len(value) > required_entries:
                                 value = value[:required_entries]
                             for item in value:
+                                if item is None and spec.get("blank_entries"):
+                                    continue
                                 if not isinstance(item, str):
                                     self.log("Warn: Validation of apps.yaml found configuration item '{}' element {} is not a string".format(name, item))
                                     self.arg_errors[name] = "Invalid type, expected string item {}".format(item)
@@ -2440,7 +2448,7 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
                                     # Allow fixed string values
                                     continue
 
-                                if sensor is None and spec.get("blank_entries", False):
+                                if sensor is None and (spec.get("blank_entries", False) or ("car_charger" in self.args and name in CAR_SETTINGS)):
                                     # A blank list entry, for an item whose runtime reads it as "not set" for that slot
                                     continue
                                 if not isinstance(sensor, str):

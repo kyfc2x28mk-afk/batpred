@@ -28,7 +28,7 @@ from datetime import timedelta, timezone
 from const import TIME_FORMAT_HA, DISPATCH_SOURCE_CHARGER_SCHEDULE
 from component_base import ComponentBase, new_http_session, writes
 from coordinator import car_record, charger_record
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, check_charger_command, ChargerControlDeferred, parse_control_setting
 from predbat_metrics import record_api_call
 
 GOOGLE_API_KEY = "AIzaSyC8ZeZngm33tpOXLpbXeKfwtyZ1WrkbdBY"  # cspell:disable-line
@@ -1437,6 +1437,7 @@ class OhmeApiClient:
     ):
         """Make an HTTP request."""
         await self._async_refresh_session()
+        check_charger_command()
 
         if self._session is None:
             self._session = self._session_factory()

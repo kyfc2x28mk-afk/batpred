@@ -1587,6 +1587,12 @@ class KrakenAPI(ComponentBase, _AUTH_BASE):
                 KRAKEN_DISPATCHES_QUERY.format(account_number=self.account_id, device_id=device_id),
                 "dispatches",
             )
+            if self.explicit_car_chargers and self._coordinator():
+                suffix = self._device_index_suffix(device_id)
+                entity = self.get_entity_name("binary_sensor", "intelligent_dispatch" + ("_" + suffix if suffix else ""))
+                rows = (data or {}).get("flexPlannedDispatches")
+                planned = self._normalize_dispatches(rows, completed=False) if isinstance(rows, list) else None
+                self._coordinator().observe_dispatch(entity, planned, self.now_utc_exact)
             if data is None:
                 continue
             fetched = True

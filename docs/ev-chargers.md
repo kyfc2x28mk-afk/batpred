@@ -2,6 +2,39 @@
 
 Setting up the EV chargers Predbat connects to directly, and how Predbat starts and stops a charger. For the car charging settings that apply whatever your charger, see [Car charging](car-charging.md).
 
+## Choosing which charger goes with each car
+
+Leave `car_charger` out of `apps.yaml` to keep Discovery's automatic numbering described below. Set it to a list to choose particular cars. The first entry is car 0. Keep the integration's automatic setup on. Choosing a charger does not turn on its control.
+
+For example, keep your supplier's dispatch sensor and the separate power and energy meters for car 0. Reserve that car with `none` and let a Hypervolt follow car 1.
+
+```yaml
+  num_cars: 2
+  car_charger:
+    - none
+    - hypervolt
+  hypervolt_automatic: true
+  hypervolt_control: true
+```
+
+A cheaper household rate can give car 1 a charging window if its own target, price limit and other settings allow it. Car 0's dispatch alone cannot start car 1. Keep your existing supplier settings. Do not enable Predbat control on equipment run by your supplier.
+
+For two different chargers use `car_charger: [hypervolt, wallbox]`. For two of the same make copy each full id from Discovery, including the part before the colon.
+
+```yaml
+  car_charger:
+    - wallbox:12345
+    - wallbox:67890
+```
+
+- Use `hypervolt`, `wallbox`, `myenergi` (Zappi), `gecloud`, `gateway` or `ohme` only when there is exactly one matching charger. Use a full id to pin the hardware across restarts. A name alone cannot distinguish a replacement after a restart.
+- A blank entry (`null` or `""`) or a position beyond your list allows automatic allocation. Remaining chargers fill free positions in Discovery order, skipping supplier dispatches and cars wired by hand. Predbat can raise `num_cars` to fit, up to eight. Use `none` to leave a specific car without a discovered charger.
+- A missing, ambiguous, duplicate or unknown choice keeps that position free and suspends automatic filling. Other unique choices can still work. Check the log and Discovery before enabling control. A list longer than eight is rejected. One charger cannot serve two cars.
+- Keep battery sizes, charge levels, limits, rates and ready times in car order. Your own charging sensors take priority at their positions. Leave a gap for a sensor Discovery supplies. Check these settings whenever you move a charger.
+- Ohme still needs car 0. The Gateway integration controls only its registered point. With this option it will not drive a Hub reporting multiple points. Where the same serial is reported locally and in the cloud, use the local entry. AlphaESS and Sigenergy supply readings only.
+- After a change the charger waits for a new successful calculation. A failed calculation cannot start it from a previously published slot. Loss of a supplier confirmation can withhold a start that depends on a discounted dispatch. Check the charger itself if a command was already sent.
+- With explicit assignments a Hypervolt or Wallbox already paused without a recorded Predbat stop may need resuming individually. A Hypervolt pause made with its individual Predbat switch is saved with its existing control settings. Check the switch and charger after a storage or communication failure.
+
 ## Ohme car charger direct integration
 
 Predbat can talk directly to the Ohme charger by configuring your Ohme account details in `apps.yaml`.
@@ -340,7 +373,7 @@ If the log gives that one charger two car numbers, one as `gateway` and one as `
 
 ## Predbat starting and stopping your charger
 
-Predbat can start and stop a GivEnergy EV charger, an Ohme charger, a myenergi Zappi, a Wallbox or a Hypervolt itself, following its own car charging plan. Each charger follows its own car. Ohme, GivEnergy Gateway, GivEnergy Cloud, Hypervolt, myenergi and Wallbox chargers are all added together, however many of each you have (one from the Ohme and one from the GivEnergy Gateway), numbered the Ohme first, then the GivEnergy Gateway's, GivEnergy Cloud, Hypervolt, myenergi and Wallbox, and the log says which car each charger is. AlphaESS and Sigenergy chargers are not cars to Predbat, as neither says whether a car is plugged in: only their energy is added, after the cars'. A car from Octopus Intelligent or Kraken takes the first number, so with two chargers it may be matched to the wrong one.
+Predbat can start and stop a GivEnergy EV charger, an Ohme charger, a myenergi Zappi, a Wallbox or a Hypervolt itself, following its own car charging plan. Each charger follows its own car. By default, Ohme, GivEnergy Gateway, GivEnergy Cloud, Hypervolt, myenergi and Wallbox chargers are all added together, however many of each you have (one from the Ohme and one from the GivEnergy Gateway), numbered the Ohme first, then the GivEnergy Gateway's, GivEnergy Cloud, Hypervolt, myenergi and Wallbox, and the log says which car each charger is. AlphaESS and Sigenergy chargers are not cars to Predbat, as neither says whether a car is plugged in: only their energy is added, after the cars'. A car from Octopus Intelligent or Kraken takes the first number, so with two chargers it may be matched to the wrong one.
 
 Each has a control setting, off unless you set it to `true` in `apps.yaml`. Control also needs the automatic setup that maps the charger to its car:
 

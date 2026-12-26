@@ -37,7 +37,7 @@ from coordinator import charger_with_stub_car
 from mock_base import CoordinatorHarness, MockBase
 from oauth_mixin import OAuthMixin
 from predbat_metrics import record_api_call
-from car_charger_control import CarChargerControl, ChargerControlDeferred, parse_control_setting
+from car_charger_control import CarChargerControl, check_charger_command, ChargerControlDeferred, parse_control_setting
 
 MYENERGI_DIRECTOR_URL = "https://director.myenergi.net"
 MYENERGI_CLOUD_URL = "https://api.s18.myenergi.net"
@@ -474,6 +474,7 @@ class MyEnergiDirectTransport(MyEnergiTransport):
         """Perform one GET against the active server, resolving the ASN if needed."""
         if self.base_url is None or self.needs_asn_refresh:
             await self._resolve_asn()
+        check_charger_command()
         url = self.base_url + path
         try:
             async with self._new_session() as session:
@@ -630,6 +631,7 @@ class MyEnergiCloudTransport(MyEnergiTransport):
 
     async def _request(self, method, path, body=None):
         """Perform one cloud API request and return the decoded JSON body."""
+        check_charger_command()
         url = MYENERGI_CLOUD_URL + path
         try:
             async with self._session_factory(headers=self._headers()) as session:
@@ -1119,6 +1121,7 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         if device.device_id not in self.control_saved_modes:
             self.control_saved_modes[device.device_id] = device.mode
             await self.save_control_modes()
+        check_charger_command()
         self.log("Info: myenergi: setting {} to {} for car {}".format(device.name, wanted, car_n))
         await self.transport.set_mode(device, wanted)
 
@@ -1250,7 +1253,7 @@ class MyEnergiAPI(ComponentBase, OAuthMixin, CarChargerControl):
         command that was refused cannot outlive the release and block a fresh snapshot later.
         """
         await super().charger_control_release()
-        if self.control_saved_modes:
+        if self.control_saved_modes and not (self.charger_control_explicit and self.charger_control_state):
             self.control_saved_modes = {}
             await self.save_control_modes()
 

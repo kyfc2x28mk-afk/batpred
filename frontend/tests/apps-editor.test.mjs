@@ -224,12 +224,23 @@ test('every declared apps setting accepts its supported single and list forms', 
       const forms = declared.endsWith('_list') || kind === 'sensor' || spec.entries ? [value, [value]] : [value]
       for (const form of forms) {
         const errors = fieldDiagnostics(name, form)
-        if (errors.length) failures.push({ name, declared, value: form, errors: errors.map(error => error.message) })
+        if (spec.max_entries !== undefined && !Array.isArray(form)) {
+          assert.ok(errors.length, `${name} must reject a scalar`)
+        } else if (errors.length) failures.push({ name, declared, value: form, errors: errors.map(error => error.message) })
       }
     }
     if (spec.or_auto && fieldDiagnostics(name, 'auto').length) failures.push({ name, value: 'auto' })
   }
   assert.deepEqual(failures, [])
+})
+
+test('charger assignments preserve empty positions and enforce the car count limit', () => {
+  for (const value of [[], ['none', 'hypervolt'], [null, '', 'wallbox:12345'], Array(8).fill('none')]) {
+    assert.deepEqual(fieldDiagnostics('car_charger', value), [])
+  }
+  for (const value of [null, 'hypervolt', [1], Array(9).fill('none')]) {
+    assert.ok(fieldDiagnostics('car_charger', value).length)
+  }
 })
 
 test('every published editor default has a matching schema type and constraints', () => {

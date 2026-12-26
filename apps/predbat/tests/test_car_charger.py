@@ -45,6 +45,7 @@ def run_car_charger_tests(my_predbat=None):
         test_changed_while_planning,
         test_pause_restart,
         test_supplier_price,
+        test_separate_plan_sensor,
         test_hub_rechecks,
         test_other_chargers,
         test_export_recovery,
@@ -340,6 +341,47 @@ def test_supplier_price():
     plan(6.66, 40, discounted=False)
     assert _tick(api) == [(charger.charger_id, False)]
     print("PASS: supplier and direct charging, price, target, outage, expiry, withdrawal and independent tariff")
+    return 0
+
+
+def test_separate_plan_sensor():
+    """Only the configured planned feed can validate a discount. History can lag in either direction."""
+    from fetch import Fetch
+
+    base, api, charger = _hypervolt()
+    coordinator = base.components.coordinator
+    history, forecast = "binary_sensor.history", "binary_sensor.forecast"
+    base.args["octopus_intelligent_slot"] = [history]
+    base.args["octopus_intelligent_planned_slot"] = forecast
+    base.car_dispatch_plan = Fetch.car_dispatch_plan.__get__(base)
+    base.car_planned_slot_entity = Fetch.car_planned_slot_entity.__get__(base)
+    now = base.now_utc
+    slots = [{"start": (now - timedelta(minutes=1)).isoformat(), "end": (now + timedelta(minutes=30)).isoformat()}]
+    base.set_state_wrapper(history, "on", {"planned_dispatches": slots})
+    base.set_state_wrapper(forecast, "on", {"planned_dispatches": slots})
+    charger.release_state = "default"
+    _plan(base)
+    assert _tick(api) == [(charger.charger_id, True)]
+    charger.release_state = "released"
+
+    def accept():
+        """Accept the original discount before rechecking the latest observations."""
+        generation = _begin(base, [1], discounted=True)
+        base.octopus_slots_planned = {0: slots}
+        coordinator.accept_car_plan(generation)
+
+    accept()
+    base.set_state_wrapper(forecast, "off", {"planned_dispatches": []})
+    assert not _tick(api), "history must not resurrect a withdrawn dispatch"
+    base.args["octopus_intelligent_slot_action_config"] = "test"
+    accept()
+    assert not _tick(api), "an action cannot be rechecked from a cached sensor"
+    del base.args["octopus_intelligent_slot_action_config"]
+    base.set_state_wrapper(history, "off", {"planned_dispatches": []})
+    base.set_state_wrapper(forecast, "on", {"planned_dispatches": slots})
+    accept()
+    assert _tick(api) == [(charger.charger_id, False)]
+    print("PASS: dispatch checks follow the planned sensor independently of completed history")
     return 0
 
 

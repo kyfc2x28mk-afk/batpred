@@ -678,9 +678,13 @@ class Coordinator:
         """Do the dispatches used for pricing still agree with the supplier? Ignore trimming of an active slot."""
         from octopus import dispatch_slots_signature
 
-        for car, entity in enumerate(entities):
-            if not entity:
+        for car, sensors in enumerate(entities):
+            if not sensors:
                 continue
+            # The completed history may still show a dispatch the planned sensor withdrew.
+            entity = sensors[1]
+            if not entity:
+                return False
             observed = self.dispatch_observations.get(entity)
             if observed is None:
                 # Our own cached sensor can predate startup. Wait for the first live query.
@@ -700,9 +704,21 @@ class Coordinator:
         return True
 
     def _dispatch_entities(self):
-        """The live list may have changed since a supplier first reported its devices."""
-        slots = self._read_arg("octopus_intelligent_slot")
-        return [None if str(value).startswith("re:") else value for value in (slots if isinstance(slots, list) else [slots])]
+        """Keep both the supplier binding and the planned feed used by fetch. Actions have no sensor to recheck."""
+        slots = self.base.get_arg("octopus_intelligent_slot", indirect=False)
+        forecasts = self.base.get_arg("octopus_intelligent_planned_slot", indirect=False)
+        if not isinstance(forecasts, list):
+            forecasts = [forecasts] if forecasts else []
+        entities = []
+        for car, slot in enumerate(slots if isinstance(slots, list) else [slots]):
+            if not slot or str(slot).startswith("re:"):
+                entities.append(None)
+            elif "octopus_intelligent_slot_action_config" in self.base.args:
+                entities.append((slot, None))
+            else:
+                planned = self.base.car_planned_slot_entity(forecasts, car, slot) if forecasts else None
+                entities.append((slot, planned or slot))
+        return entities
 
     def charger_windows(self, source, device_id, car, now):
         """Live and cancelled windows for this binding, or None while it has no accepted decision."""

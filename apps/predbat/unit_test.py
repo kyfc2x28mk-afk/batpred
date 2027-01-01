@@ -27,6 +27,7 @@ if hasattr(sys.stderr, "reconfigure"):
 CALLER_ENVIRONMENT = dict(os.environ)
 
 from predbat import PredBat
+from tests.test_private_diagnostics import run_ev_private_tests, run_thermal_private_tests
 from tests.test_infra import FIXTURE_MINUTES_NOW, TestHAInterface, set_plot_enabled
 from tests.test_compute_metric import run_compute_metric_tests
 from tests.test_pv90 import run_pv90_tests
@@ -773,6 +774,8 @@ def main():
     # Test registry - table of all available tests
     # Format: (name, function, description, slow)
     TEST_REGISTRY = [
+        ("ev_private", run_ev_private_tests, "Private EDF vehicle and household scenarios", False),
+        ("retention_private", run_thermal_private_tests, "Private thermal retention diagnostic", False),
         ("secrets", run_secrets_tests, "Secrets loading tests", False),
         ("select_tests", test_select_tests, "--test and -k test selection accepts function names and a test_ prefix", False),
         ("run_parallel", test_run_parallel, "--jobs shares the tests between workers in their own directories and prints a failed worker's log", False),

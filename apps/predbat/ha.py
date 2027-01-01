@@ -1211,7 +1211,17 @@ class HAInterface(ComponentBase):
         last_changed = item.get("last_changed", item.get("last_updated", None))
         if "state" in item:
             state = item["state"]
-            self.state_data[entity_id] = {"state": state, "attributes": attributes, "last_changed": last_changed}
+            entry = {"state": state, "attributes": attributes, "last_changed": last_changed}
+            # A repeated meter reading can be fresh even when its value did not change.
+            if (getattr(self, "args", {}).get("ev_headroom_advice_enable") is True or getattr(self, "args", {}).get("thermal_retention_enable") is True) and (item.get("last_reported") or item.get("last_updated")):
+                entry["last_updated"] = item.get("last_reported") or item["last_updated"]
+                # For vehicle evidence keep the individual update distinct from a repeated integration poll.
+                if item.get("last_reported") and self.args.get("ev_headroom_advice_enable") is True:
+                    cfg = self.args.get("ev_headroom_advice")
+                    vehicles = cfg.get("vehicles") if isinstance(cfg, dict) else None
+                    if isinstance(vehicles, list) and any(isinstance(v, dict) and entity_id in v.values() for v in vehicles):
+                        entry["ev_updated"] = item.get("last_updated") or last_changed
+            self.state_data[entity_id] = entry
             if not nodb and self.db_enable and ((self.db_mirror_ha and (entity_id in self.db_mirror_list)) or self.db_primary):
                 # Instead of appending to a local mirror_updates list, call the database manager to schedule the update
                 if last_changed:

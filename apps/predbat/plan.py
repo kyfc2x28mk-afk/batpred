@@ -593,6 +593,13 @@ class Plan:
             age = "awaiting"
         return age
 
+    def dynamic_load_dispatch_sensors(self):
+        """A verified single EDF charge point has its own meter. Other installations retain native attribution."""
+        meter = getattr(self, "_ev_dispatch_meter", None)
+        if meter and self.dynamic_load_car_sensors.get(0) == meter and self.args.get("ev_headroom_advice_enable") is True and self.args.get("ev_vehicle_model_enable") is True:
+            return {0: meter}
+        return self.dynamic_load_car_sensors
+
     def dynamic_load_any_car_charging_now(self):
         """
         Whether any car's car_charging_now entity reads charging right now.
@@ -602,7 +609,7 @@ class Plan:
         calls 0 can read idle while the dispatch's car charges on the charger it calls 1. Any car charging
         is taken as the dispatch running, so it is never cancelled for being on the other charger.
         """
-        return any(self.car_charging_now_reading(car_n) for car_n in self.dynamic_load_car_sensors)
+        return any(self.car_charging_now_reading(car_n) for car_n in self.dynamic_load_dispatch_sensors())
 
     def car_charging_now_reading(self, car_n):
         """
@@ -668,7 +675,7 @@ class Plan:
         """
         period_start = self.midnight_utc + timedelta(minutes=minute - minute % 30)
         ended_at = self.midnight_utc + timedelta(minutes=dispatch_end)
-        for car_n, entity_id in self.dynamic_load_car_sensors.items():
+        for car_n, entity_id in self.dynamic_load_dispatch_sensors().items():
             state = self.dynamic_load_car_charge_from.get(car_n)
             if state and state["entity"] == entity_id and state["charging"] and state["from"] is not None and period_start <= state["from"] < ended_at and self.car_charging_now_reading(car_n):
                 return True
@@ -6508,6 +6515,8 @@ class Plan:
             import_kwh_h0 = pred.import_kwh_h0
             predict_export = pred.predict_export
 
+            if save in ("best10", "best90", "best") and getattr(self, "args", {}).get("ev_headroom_advice_enable") is True and getattr(self, "plugin_system", None):
+                self.plugin_system.call_hooks("on_ev_series", scenario=save, prediction=pred, scored_minutes=end_record)
             if save == "best":
                 # The chosen plan's import/export running totals, to value saving sessions against their baseline (#2090)
                 self.import_kwh_time_best = import_kwh_time
@@ -6575,6 +6584,9 @@ class Plan:
                 for car_n in range(self.num_cars):
                     if car_n > 0:
                         postfix = "_" + str(car_n)
+                    if car_n in getattr(self, "_ev_unassigned", ()):
+                        self.dashboard_item(self.prefix + ".car_soc" + postfix, state="unknown", attributes={"reason": "unverified_vehicle"})
+                        continue
                     self.dashboard_item(
                         self.prefix + ".car_soc" + postfix,
                         state=dp2(final_car_soc[car_n] / self.car_charging_battery_size[car_n] * 100.0),
@@ -6761,6 +6773,9 @@ class Plan:
                 for car_n in range(self.num_cars):
                     if car_n > 0:
                         postfix = "_" + str(car_n)
+                    if car_n in getattr(self, "_ev_unassigned", ()):
+                        self.dashboard_item(self.prefix + ".car_soc_best" + postfix, state="unknown", attributes={"reason": "unverified_vehicle"})
+                        continue
                     self.dashboard_item(
                         self.prefix + ".car_soc_best" + postfix,
                         state=dp2(final_car_soc[car_n] / self.car_charging_battery_size[car_n] * 100.0),

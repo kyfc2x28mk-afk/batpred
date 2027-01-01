@@ -2981,6 +2981,11 @@ CURRENCY_UNITS = ("p", "p/kWh", "p/kg")
 
 # Apps.yaml validation schema
 APPS_SCHEMA = {
+    "thermal_retention_enable": {"type": "boolean", "description": "Private diagnostic for passive cooling. Defaults to false."},
+    "thermal_retention": {"type": "dict", "description": "Temperature, heat demand and activity channels for the private diagnostic."},
+    "ev_headroom_advice_enable": {"type": "boolean", "description": "Private read-only EDF scenario diagnostic. Defaults to false."},
+    "ev_vehicle_model_enable": {"type": "boolean", "description": "Allow identified vehicle measurements during live plan calculation only. Requires EV advice and defaults to false."},
+    "ev_headroom_advice": {"type": "dict", "description": "Private charger routing, vehicle profiles, travel constraints and household scenarios."},
     "currency_code": {"type": "string", "description": "Optional ISO 4217 currency code, for example GBP, EUR or SEK, used by the web interface to place the currency symbol and separators for your locale. Defaults to Home Assistant's currency setting."},
     "currency_symbols": {"type": "string|string_list", "description": "Currency symbols used throughout Predbat. Supply the major-unit symbol first and the minor-unit symbol second, for example ['£', 'p'] or ['$', 'c']."},
     "currency_scale": {"type": "float", "description": "Roughly how many of your minor currency units make one penny. Predbat scales the minimum and maximum of every setting measured in the minor unit by it."},

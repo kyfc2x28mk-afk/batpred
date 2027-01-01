@@ -3550,6 +3550,8 @@ chart.render();
             # Status and SOC are indexed by car; charger power and energy may be
             # shared by several cars, so keep those as combined readings.
             car_socs = self.get_arg("car_charging_soc", default=None)
+            # The private model restores these connector placeholders before execution. They are never live percentages.
+            neutral = self.base.args.get("ev_headroom_advice_enable") is True and self.base.args.get("ev_vehicle_model_enable") is True and self.base.args.get("car_charging_soc") == [0, 0]
             status_values = self.get_arg("car_charging_status", default=None)
             planned_values = self.get_arg("car_charging_planned", default=None)
             # Raw list: resolving would format {..} in a name and drop that entry, shifting later names
@@ -3584,6 +3586,8 @@ chart.render();
                     soc = tracked_kwh[index] / battery_sizes[index] * 100
                 elif index in soc_overrides:
                     soc = soc_overrides[index]
+                elif neutral:
+                    soc = None
                 else:
                     soc = self.get_arg("car_charging_soc", default=None, index=index, can_override=False) if index < len(car_socs) else None
                 # The fetch cycle's reading, so each row agrees with the rest of the card
@@ -3594,6 +3598,8 @@ chart.render();
                 cars.append({"name": name or None, "status": str(status) if status is not None else None, "soc": _optional_float(soc), "charging": charging, "plugged": plugged})
             # Before the first fetch num_cars is 0, so read car 0 directly, still without get_arg's per-poll override note
             car_soc = cars[0]["soc"] if cars else _optional_float(soc_overrides.get(0, self.get_arg("car_charging_soc", default=None, index=0, can_override=False)))
+            if neutral and not cars and 0 not in soc_overrides:
+                car_soc = None
 
             # Energy charged since midnight from the scaled kWh history, so a session, daily or lifetime sensor all read the same
             # Real minutes since midnight, so a clock-change day reads back to the right start (GH#5760)

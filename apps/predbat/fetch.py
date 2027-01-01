@@ -32,6 +32,7 @@ from utils import (
     time_string_to_stamp,
     yaml_time_to_string,
     minute_data,
+    history_depth_minutes,
     get_now_from_cumulative,
     MinuteArray,
     PackedRates,
@@ -140,6 +141,14 @@ class LoadSourceMissing(ValueError):
     a component's automatic configuration sets load_today once it has started (#5092). A ValueError subclass, as
     the bare ValueError it replaces was, so other callers of fetch_sensor_data() see no change.
     """
+
+
+def _ev_dispatch_inputs(base, save, configured_rate):
+    """Allow an opted-in live forecast to supply a physical profile without altering connector settings."""
+    inputs = {}
+    if save and base.octopus_intelligent_charging and getattr(base, "plugin_system", None) and base.args.get("ev_headroom_advice_enable") is True and base.args.get("ev_vehicle_model_enable") is True:
+        base.plugin_system.call_hooks("on_ev_dispatch", inputs=inputs, configured_rate=configured_rate)
+    return inputs
 
 
 class Fetch:
@@ -1128,7 +1137,7 @@ class Fetch:
         else:
             return max(data.get(index + 1, 0) - data.get(index, 0), 0)
 
-    def minute_data_import_export(self, max_days_previous, now_utc, key, scale=1.0, required_unit=None, increment=True, smoothing=True, pad=True, required=True, tracked=True):
+    def minute_data_import_export(self, max_days_previous, now_utc, key, scale=1.0, required_unit=None, increment=True, smoothing=True, pad=True, required=True, tracked=True, mark_covered=False, check_history=None):
         """
         Download one or more entities for import/export data
 
@@ -1137,6 +1146,9 @@ class Fetch:
                          history is then reported once as information instead of as a fetch failure, as
                          Home Assistant legitimately has no history for entities its recorder isn't storing.
         :param key: an apps.yaml item name, an entity id, or a list of entity ids whose histories are summed
+        :param check_history: Optional Load ML check of each raw series before conversion or summation.
+        :param mark_covered: Set covered_minutes on a smoothed result to how far back every one of the entities was read, 0 if
+                             any has no history. Not for a series kept on self: the debug dump writes a marked one slowly.
         """
         if isinstance(key, list):
             entity_ids = key
@@ -1152,6 +1164,7 @@ class Fetch:
             entity_ids = []
 
         import_today = {}
+        depths = []
         for entity_id in entity_ids:
             # Ignore invalid entity IDs, they might be fixed values
             if (not entity_id) or ("." not in entity_id):
@@ -1164,6 +1177,8 @@ class Fetch:
                 self.log("Warn: No history data found for {} : {}".format(entity_id, exc))
                 history = []
 
+            if check_history is not None and not check_history(entity_id, history[0] if history else []):
+                history = []
             if history and len(history) > 0 and len(history[0]) > 0:
                 item = history[0][0]
                 try:
@@ -1177,6 +1192,8 @@ class Fetch:
                 else:
                     age_days = min(age_days, age.days)
 
+                if mark_covered:
+                    depths.append(history_depth_minutes(history[0], now_utc))
                 import_today, _ = minute_data(
                     history[0],
                     max_days_previous if pad else age_days,
@@ -1192,6 +1209,8 @@ class Fetch:
                     can_modify_history=True,  # history is not accessed after this point, so minute_data can freely modify it
                 )
             else:
+                if mark_covered:
+                    depths.append(0)
                 if not required:
                     # Optional data - Home Assistant simply has no history for this entity, which is
                     # normal when its recorder isn't configured to store it, so don't cry wolf
@@ -1205,12 +1224,16 @@ class Fetch:
 
         if import_today and smoothing:
             size = (max_days_previous * 24 * 60 + 2) if pad else (max(import_today.keys()) + 2)
-            return MinuteArray(import_today, size)
+            series = MinuteArray(import_today, size)
+            if mark_covered:
+                series.covered_minutes = min(depths + [size - 2])
+            return series
         return import_today
 
-    def minute_data_load(self, now_utc, entity_name, max_days_previous, load_scaling=1.0, required_unit=None, interpolate=False, pad=True, clean_increment=True):
+    def minute_data_load(self, now_utc, entity_name, max_days_previous, load_scaling=1.0, required_unit=None, interpolate=False, pad=True, clean_increment=True, check_history=None):
         """
         Download one or more entities for load data
+        :param check_history: Optional Load ML check of each raw series before conversion or summation.
         """
         if "." not in entity_name:
             entity_ids = self.get_arg(entity_name, indirect=False)
@@ -1236,6 +1259,8 @@ class Fetch:
             except (ValueError, TypeError):
                 history = []
 
+            if check_history is not None and not check_history(entity_id, history[0] if history else []):
+                history = []
             if isinstance(history, list) and history and history[0]:
                 item = history[0][0]
                 try:
@@ -2867,6 +2892,7 @@ class Fetch:
 
         # Get octopus intelligent slot configuration - could be single value or list for multiple cars
         entity_id_config = self.get_arg("octopus_intelligent_slot", indirect=False)
+        configured_rate = self.car_charging_rate[0] if getattr(self, "car_charging_rate", None) else None
 
         # Normalize to list for multi-car support
         if entity_id_config and not isinstance(entity_id_config, list):
@@ -2887,6 +2913,7 @@ class Fetch:
         # Cars whose charging plan came from Octopus Intelligent dispatch slots this cycle - used
         # below to decide which cars get a model-facing charge limit override (#4967)
         iog_slot_cars = []
+        ev = {}
         if save:
             # Read below once the dispatches are in; none without Octopus Intelligent slots. A compare.py run (save False)
             # keeps this cycle's, as the record is the same whatever the tariff
@@ -2977,10 +3004,6 @@ class Fetch:
                 planned_used = self.smart_control_off_slots(planned, bool(planned_entity_id)) if smart_control_off else planned
                 if self.octopus_intelligent_ignore_unplugged and not (self.car_charging_planned[car_n] or self.car_charging_now[car_n]):
                     planned_used = []
-                # The half hours a planned dispatch has already run in, until the completed list has them (#5520).
-                # After the completed list, which is the record once it arrives, and ahead of the planned one
-                self.octopus_slots[car_n] += self.octopus_held_dispatches(car_n, completed or [], planned_used)
-                self.octopus_slots[car_n] += planned_used or []
                 self.octopus_slots_planned[car_n] = planned_used
 
                 # Extract vehicle data if we can get it
@@ -3012,6 +3035,13 @@ class Fetch:
 
                 # Get car charging limit again from car based on new battery size
                 self.car_charging_limit[car_n] = dp3((float(self.get_arg("car_charging_limit", 100.0, index=car_n)) * self.car_charging_battery_size[car_n]) / 100.0)
+
+                # Bind the meter before judging a withdrawn current-period dispatch.
+                ev = _ev_dispatch_inputs(self, save and len(entity_id_list) == 1, configured_rate)
+                # The half hours a planned dispatch has already run in, until the completed list has them (#5520).
+                # After the completed list, which is the record once it arrives, and ahead of the planned one
+                self.octopus_slots[car_n] += self.octopus_held_dispatches(car_n, completed or [], planned_used)
+                self.octopus_slots[car_n] += planned_used or []
 
                 # #4516 Stage 1: diagnostic dispatch-timeline log. Purely observational - see
                 # build_dispatch_timeline()'s and dispatch_timeline_should_log()'s docstrings.
@@ -3096,7 +3126,7 @@ class Fetch:
                     if not entity_id_list[car_n]:
                         continue
                     if not self.octopus_intelligent_ignore_unplugged or self.car_charging_planned[car_n] or self.car_charging_now[car_n]:
-                        self.car_charging_slots[car_n] = self.load_octopus_slots(car_n, self.octopus_slots[car_n], self.octopus_intelligent_consider_full)
+                        self.car_charging_slots[car_n] = self.load_octopus_slots(car_n, self.octopus_slots[car_n], self.octopus_intelligent_consider_full, **ev.get(car_n, {}))
                         if self.car_charging_slots[car_n]:
                             iog_slot_cars.append(car_n)
                             self.log(

@@ -18,6 +18,7 @@ single orchestrator that runs the main prediction/optimisation loop every 5 minu
 """
 
 import copy
+from contextlib import ExitStack
 import json
 import os
 import sys
@@ -147,6 +148,21 @@ EXECUTION_STATE_RECONFIRM_MINUTES = 10
 # Saved flags older than this are not believed on load, and one dated further than the clock skew allowance ahead is not either
 EXECUTION_STATE_MAX_AGE_MINUTES = 30
 EXECUTION_STATE_MAX_FUTURE_MINUTES = 5
+
+
+def _plan_with_ev_inputs(base, recompute, plan_at):
+    """Scope optional vehicle inputs to a live forecast, restoring normal inputs before execution."""
+    if plan_at is None and getattr(base, "plugin_system", None) and base.args.get("ev_headroom_advice_enable") is True:
+        with ExitStack() as scope:
+            base.plugin_system.call_hooks("on_ev_snapshot_start")
+            if base.args.get("ev_vehicle_model_enable") is True:
+                base.plugin_system.call_hooks("on_ev_plan_inputs", scope=scope)
+                if getattr(scope, "ev_abort", False):
+                    base.plan_valid = False
+                    base.log("Vehicle or supplier inputs changed during dispatch calculation. Awaiting a fresh plan.")
+                    return None
+            return base.calculate_plan(recompute=recompute or getattr(scope, "ev_recompute", False))
+    return base.calculate_plan(recompute=recompute)
 
 
 class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, Marginal, Execute, Output, AdditionalLoad, HeatingLoad, UserInterface, GitHub):
@@ -1676,7 +1692,9 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
             self.log("Plan was last updated on {} and is now {} minutes old".format(self.plan_last_updated, dp1(plan_age_minutes)))
 
         # Calculate the new plan (or re-use existing)
-        recompute = self.calculate_plan(recompute=recompute)
+        recompute = _plan_with_ev_inputs(self, recompute, plan_at)
+        if recompute is None:
+            return None
 
         self.update_saving_session_plan(recomputed=recompute)
 
@@ -1750,15 +1768,25 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
         returns executed=False and does not run bookkeeping. Existing timer callers ignore it.
         """
 
+        ev = getattr(self, "plugin_system", None) if getattr(self, "args", {}).get("ev_headroom_advice_enable") is True else None
+        if ev:
+            ev.call_hooks("on_ev_cycle", historical=plan_at is not None)
+
         def timed(stage, call, *args, **kwargs):
             """Accumulate a stage's elapsed time, including an early return or exception."""
-            if timings is None:
-                return call(*args, **kwargs)
-            began = time.perf_counter()
+            began = time.perf_counter() if timings is not None else None
             try:
-                return call(*args, **kwargs)
+                result = call(*args, **kwargs)
+            except Exception:
+                if ev:
+                    ev.call_hooks("on_ev_refused")
+                raise
             finally:
-                timings[stage] = timings.get(stage, 0.0) + time.perf_counter() - began
+                if timings is not None:
+                    timings[stage] = timings.get(stage, 0.0) + time.perf_counter() - began
+            if ev and result is None and call in (self.plan_once, self.execute_once, _plan_with_ev_inputs):
+                ev.call_hooks("on_ev_refused")
+            return result
 
         plan = timed("plan_s", self.plan_once, scheduled=scheduled, plan_at=plan_at)
         if plan is None:
@@ -1785,7 +1813,8 @@ class PredBat(hass.Hass, Octopus, Energidataservice, Stromligning, Fetch, Plan, 
                     self.log("Adding a random delay of {:.1f} seconds before recalculating the plan....".format(delay))
                     time.sleep(delay)
                 # Calculate an updated plan, fetch the inverter data again and execute the plan
-                timed("plan_s", self.calculate_plan, recompute=True)
+                if timed("plan_s", _plan_with_ev_inputs, self, True, plan_at) is None:
+                    return None
                 # The saving session comparison only runs on a freshly optimised plan, and this is often the only one in the cycle (#2090)
                 timed("plan_s", self.update_saving_session_plan, recomputed=True)
                 if self.plan_valid:

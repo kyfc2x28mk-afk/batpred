@@ -3684,6 +3684,20 @@ class OctopusAPI(ComponentBase):
         return self.account_data
 
 
+def _dispatch_vehicle(base, car_n, segments, vehicle):
+    """Use connector defaults unless a validated vehicle supplied the physical limits."""
+    if vehicle is None:
+        return base.car_charging_soc[car_n], base.car_charging_limit[car_n], None
+    soc, limit, rate = vehicle
+    if base.car_charging_now[car_n]:
+        # Only the gap between a measured charge and the next supplier slot consumes
+        # additional room. dynamic_load_car_charging_now ends at the interval boundary.
+        boundary = base.minutes_now + base.plan_interval_minutes - base.minutes_now % base.plan_interval_minutes
+        first = min((slot[0] for slot, _ in segments if slot[1] > base.minutes_now), default=boundary)
+        soc += max(0, min(first, boundary) - base.minutes_now) * rate * base.car_charging_loss / 60
+    return soc, limit, rate
+
+
 class Octopus:
     """High-level Octopus rate loading mixin used by the Fetch class.
 
@@ -5142,7 +5156,7 @@ class Octopus:
                     over_cap[minute] = over_cap.get(minute, 0.0) + kwh_per_minute
         return over_cap
 
-    def load_octopus_slots(self, car_n, octopus_slots, octopus_intelligent_consider_full):
+    def load_octopus_slots(self, car_n, octopus_slots, octopus_intelligent_consider_full, *, vehicle=None):
         """
         Turn octopus slots into charging plan
         """
@@ -5150,9 +5164,8 @@ class Octopus:
         if car_n >= self.num_cars:
             # Car not configured, just return the slots as they are (for export or other non-car use)
             return new_slots
-        car_soc = self.car_charging_soc[car_n]
-        limit = self.car_charging_limit[car_n]
         own_segments, budget_minutes = self.octopus_cap_segments(car_n, octopus_slots)
+        car_soc, limit, ac_rate = _dispatch_vehicle(self, car_n, own_segments, vehicle)
 
         # Add in the current charging slot
         for slot, capped in own_segments:
@@ -5199,15 +5212,18 @@ class Octopus:
                         kwh = kwh * (end_minutes - self.minutes_now) / (end_minutes - start_minutes)
                         kwh_original = kwh
                         start_minutes = self.minutes_now
+                    # A charger request can exceed the physical connector's rating.
+                    kwh = kwh_original = min(kwh, ac_rate * (end_minutes - start_minutes) / 60) if vehicle is not None else kwh
                     kwh_expected = kwh * self.car_charging_loss
                     if octopus_intelligent_consider_full:
                         kwh_expected = max(min(kwh_expected, limit - car_soc), 0)
-                        kwh = dp2(kwh_expected / self.car_charging_loss)
+                        kwh = kwh_expected / self.car_charging_loss if vehicle is not None else dp2(kwh_expected / self.car_charging_loss)
 
                     # Remove the remaining unused time
                     if octopus_intelligent_consider_full and kwh > 0 and (min(car_soc + kwh_expected, limit) >= limit):
                         required_extra_soc = max(limit - car_soc, 0)
-                        required_minutes = int(required_extra_soc / (kwh_original * self.car_charging_loss) * (end_minutes - start_minutes) + 0.5) if kwh_original > 0 else 0
+                        duration = required_extra_soc / (kwh_original * self.car_charging_loss) * (end_minutes - start_minutes) if kwh_original > 0 else 0
+                        required_minutes = max(1, math.ceil(duration - 1e-9)) if vehicle is not None else int(duration + 0.5)
                         required_minutes = min(required_minutes, end_minutes - start_minutes)
                         end_minutes = start_minutes + required_minutes
 
@@ -5978,7 +5994,10 @@ class Octopus:
 
         current_minute = (self.minutes_now // 30) * 30
         keep_current = not self.octopus_intelligent_dynamic
-        candidates = [] if any(self.car_charging_now) else sorted(self.io_adjusted)
+        charging = any(self.car_charging_now)
+        if save and getattr(self, "_ev_dispatch_meter", None) and self.args.get("ev_vehicle_model_enable") is True and self.args.get("ev_headroom_advice_enable") is True:
+            charging = self.car_charging_now[0]
+        candidates = [] if charging else sorted(self.io_adjusted)
         stripped = 0
         stripped_periods = set()
         for minute in candidates:

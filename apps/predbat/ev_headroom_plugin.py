@@ -1273,7 +1273,7 @@ def export_bound(base, rows, low):
         # Export and import are mutually exclusive within a captured net grid step.
         if series.grid[i] < 0 and series.battery[i] > 0:
             available += min(-series.grid[i], series.battery[i] * base.inverter_loss) * HOURS
-        used = min(available, paid.get(i * STEP, 0.0))
+        used = min(available, paid.get(i * STEP) or 0.0)
         offset += used
         available = min(available - used, max(0, base.soc_max - series.soc[i + 1]) * base.inverter_loss * base.battery_loss_discharge)
     return offset
@@ -1286,8 +1286,30 @@ def tomorrow_summary(base, day, rows, threshold, info):
         return "incomplete_forecast"
     if day["estimated_tariff"]:
         return "estimated_tariff"
-    if day["risk"] == "unknown":
-        return "uncertain_import"
+    partial = day["risk"] == "unknown"
+    low = day["risk"] == "watch"
+    amount = math.fsum(r.stress if low else (r.short or 0) for r in rows)
+    bound = export_bound(base, rows, low) if day["risk"] != "low" else 0.0
+    if partial:
+        # Give ambiguous intervals no credit. Even after earlier exports
+        # the independently identified normal deficit must be material.
+        if amount - bound <= threshold + 1e-9:
+            return "uncertain_import"
+        for r in rows:
+            for name, energy in (("best", r.short), ("best10", r.stress)):
+                if energy is not None:
+                    continue
+                series = base.series_ev.get(name)
+                if not series or not r.usable:
+                    return "uncertain_import"
+                # At reserve exposure already excludes peaks. Above reserve
+                # PV can share the inverter ceiling with battery discharge.
+                # Holds, charging and inconsistent flows remain unresolved.
+                i = r.offset // STEP
+                start, end = series.soc[i : i + 2]
+                if series.battery[i] < 0 or end > start or (end > base.reserve + 0.001 and (series.battery[i] == 0 or end == start)):
+                    return "uncertain_import"
+        day.update(risk="high", shortfall_kwh=round(amount, 3), scored_shortfall_kwh=round(amount, 3))
     evening = min(min(r.start, r.end) for r in rows if r.when.hour >= 16)
     for key, energy in (("soc_06", rows[0].start), ("soc_16", day["soc_16_kwh"]), ("soc_23", rows[-1].end), ("min_evening_soc", evening), ("low_solar_soc_23", rows[-1].low_end)):
         info[key + "_kwh"] = round(energy, 3)
@@ -1299,9 +1321,6 @@ def tomorrow_summary(base, day, rows, threshold, info):
     if day["risk"] == "low":
         info["summary"] = f"Tomorrow — no additional EDF slot needed. Battery at 23:00 {info['soc_23_pct']:g}%, lower solar {info['low_solar_soc_23_pct']:g}%. No material full-price household shortfall expected."
         return "green"
-    low = day["risk"] == "watch"
-    amount = math.fsum(r.stress if low else r.short for r in rows)
-    bound = export_bound(base, rows, low)
     info["prior_export_offset_bound_kwh"] = round(bound, 3)
     if bound > 0 and amount - bound < threshold - 1e-9:
         info["summary"] = f"Tomorrow — review earlier battery exports first. They could explain up to {bound:.2f} kWh of the {'lower-solar ' if low else ''}shortfall."
@@ -1313,6 +1332,8 @@ def tomorrow_summary(base, day, rows, threshold, info):
         if hit:
             message += f" Battery expected at reserve by {hit:%H:%M}."
     info["summary"] = message + f" Estimated full-price household imports {amount:.2f} kWh."
+    if partial:
+        info["summary"] += " Power-limited and ambiguous imports excluded."
     if bound > 0:
         info["summary"] += " Earlier battery exports contribute to this risk."
     return "amber" if low else "red"

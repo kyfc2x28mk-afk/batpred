@@ -1137,7 +1137,7 @@ class Fetch:
         else:
             return max(data.get(index + 1, 0) - data.get(index, 0), 0)
 
-    def minute_data_import_export(self, max_days_previous, now_utc, key, scale=1.0, required_unit=None, increment=True, smoothing=True, pad=True, required=True, tracked=True, mark_covered=False, check_history=None):
+    def minute_data_import_export(self, max_days_previous, now_utc, key, scale=1.0, required_unit=None, increment=True, smoothing=True, pad=True, required=True, tracked=True, mark_covered=False, check_history=None, spread_held=True):
         """
         Download one or more entities for import/export data
 
@@ -1204,6 +1204,7 @@ class Fetch:
                     smoothing=smoothing,
                     scale=scale,
                     clean_increment=increment,
+                    spread_held=spread_held,
                     accumulate=import_today,
                     required_unit=required_unit,
                     can_modify_history=True,  # history is not accessed after this point, so minute_data can freely modify it
